@@ -12,10 +12,29 @@ from .naming import sanitize_component
 MatchKind = Literal["confirmed", "suspected", "missing", "unverified"]
 
 
+class CloudIndex:
+    """Preserve the first identity/name match in inventory order."""
+
+    def __init__(self, files: list[dict]):
+        self.by_path = {}
+        self.by_identity = {}
+        self.by_name = {}
+        for position, file in enumerate(files):
+            remote = str(file["remote_path"])
+            self.by_path[remote] = file
+            path = PurePosixPath(remote)
+            identity = identity_from_name(path.name)
+            if identity:
+                self.by_identity.setdefault(identity, file)
+            if len(path.parts) >= 5:
+                name = (path.parts[-4].casefold(), path.stem.casefold())
+                self.by_name.setdefault(name, (position, remote))
+
+
 def classify_cloud_video(
     video: dict,
     upload: dict | None,
-    files: list[dict],
+    files: list[dict] | CloudIndex,
     *,
     verified: bool,
 ) -> tuple[MatchKind, str]:
@@ -23,33 +42,27 @@ def classify_cloud_video(
     if not verified:
         return "unverified", ""
     key = (int(video["chat_id"]), int(video["message_id"]))
-    by_path = {str(file["remote_path"]): file for file in files}
+    index = files if isinstance(files, CloudIndex) else CloudIndex(files)
     if upload and upload.get("status") == "completed" and upload.get("remote_path"):
         remote_path = str(upload["remote_path"])
-        cloud_file = by_path.get(remote_path)
+        cloud_file = index.by_path.get(remote_path)
         if cloud_file and (
             int(upload.get("remote_size") or 0) > 0
             and int(cloud_file["size"]) == int(upload["remote_size"])
         ):
             return "confirmed", remote_path
-    for file in files:
+    file = index.by_identity.get(key)
+    if file:
         path = str(file["remote_path"])
-        if identity_from_name(PurePosixPath(path).name) == key:
-            if upload and upload.get("status") != "completed":
-                return "suspected", path
-            if upload and int(upload.get("remote_size") or 0) != int(file["size"]):
-                return "suspected", path
-            if int(file["size"]) <= 0:
-                return "suspected", path
-            return "confirmed", path
+        if upload and upload.get("status") != "completed":
+            return "suspected", path
+        if upload and int(upload.get("remote_size") or 0) != int(file["size"]):
+            return "suspected", path
+        if int(file["size"]) <= 0:
+            return "suspected", path
+        return "confirmed", path
     chat_name = sanitize_component(str(video.get("chat_title") or "未命名")).casefold()
     stem = sanitize_component(PurePosixPath(str(video.get("name") or "")).stem).casefold()
-    for file in files:
-        path = PurePosixPath(str(file["remote_path"]))
-        parts = path.parts
-        if len(parts) < 5 or parts[-4].casefold() != chat_name:
-            continue
-        remote_stem = path.stem.casefold()
-        if remote_stem in {stem, f"{stem}_tg_{key[1]}"}:
-            return "suspected", str(path)
-    return "missing", ""
+    matches = [index.by_name.get((chat_name, name)) for name in (stem, f"{stem}_tg_{key[1]}")]
+    first = min((match for match in matches if match), default=None)
+    return ("suspected", first[1]) if first else ("missing", "")

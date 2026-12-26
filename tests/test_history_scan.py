@@ -172,6 +172,29 @@ def test_thumbnail_loader_uses_telegram_thumb_and_local_cache(tmp_path: Path) ->
     assert client.download_calls == [(message.id, -1)]
 
 
+def test_cached_chat_without_scan_retries_and_rejects_old_requests(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    paths.ensure()
+    worker = TelegramWorker(paths, AppConfig())
+    client = FakeClient()
+    worker.client = client
+    events = []
+    worker.thumbnail_ready.connect(lambda *args: events.append(args))
+    attempts = []
+
+    async def flaky_download(message, file, thumb):
+        attempts.append(message.id)
+        if len(attempts) == 1:
+            raise TimeoutError
+        return b"image"
+
+    client.download_media = flaky_download
+    asyncio.run(worker.load_video_thumbnails(3, 42, [{"message_id": 300}]))
+    asyncio.run(worker.load_video_thumbnails(2, 41, [{"message_id": 250}]))
+    assert attempts == [300, 300]
+    assert events == [(3, 42, 300, b"image", "")]
+
+
 def test_download_directory_names_and_priority_queue(tmp_path: Path) -> None:
     paths = make_paths(tmp_path)
     paths.ensure()

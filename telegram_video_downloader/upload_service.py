@@ -1043,8 +1043,13 @@ class UploadWorker(QObject):
                 record = self.storage.get_upload(*key)
                 if not record or not record["remote_path"]:
                     continue
+                if key in self._active or record["status"] in ("queued", "processing", "uploading"):
+                    continue
                 parts = [part for part in record["remote_path"].split("/") if part]
                 info = await self._propfind(client, parts)
+                # A queued or completed upload may have replaced this record during WebDAV I/O.
+                if key in self._active or self.storage.get_upload(*key) != record:
+                    continue
                 if info is None:
                     self.storage.update_upload(
                         *key, "remote_missing", "云端文件已被删除"

@@ -80,6 +80,7 @@ class TelegramWorker(QObject):
         self._chat_titles: dict[int, str] = {}
         self._video_scan_task: asyncio.Task | None = None
         self._thumbnail_request_id = 0
+        self._thumbnail_resume_at = 0.0
         self._thumbnail_messages: dict[tuple[int, int], Any] = {}
         self._thumbnail_semaphore: asyncio.Semaphore | None = None
         self._shutting_down = False
@@ -229,6 +230,7 @@ class TelegramWorker(QObject):
 
     async def refresh_new_videos(self, request_id: int, chat_id: int, newest_id: int) -> None:
         """Query only messages newer than the persisted catalogue head."""
+        await self.activate_thumbnails(request_id)
         try:
             self._require_authorized()
             entity = self._chat_entities.get(chat_id)
@@ -268,6 +270,7 @@ class TelegramWorker(QObject):
 
     async def recheck_history(self, request_id: int, chat_id: int) -> None:
         """Rebuild one chat's catalogue without hiding the old one mid-scan."""
+        await self.activate_thumbnails(request_id)
         try:
             self._require_authorized()
             entity = self._chat_entities.get(chat_id)
@@ -330,9 +333,7 @@ class TelegramWorker(QObject):
             page_size,
             bool(page_state),
         )
-        if request_id != self._thumbnail_request_id:
-            self._thumbnail_request_id = request_id
-            self._thumbnail_messages.clear()
+        await self.activate_thumbnails(request_id)
         previous = self._video_scan_task
         if previous and not previous.done():
             LOGGER.info("Cancelling previous video scan before request_id=%s", request_id)
@@ -560,72 +561,76 @@ class TelegramWorker(QObject):
             "document": "视频文件",
         }[key]
 
+    async def activate_thumbnails(self, request_id: int) -> None:
+        if request_id > self._thumbnail_request_id:
+            self._thumbnail_request_id = request_id
+            self._thumbnail_messages.clear()
+
+    async def _fetch_thumbnail(self, chat_id: int, message_id: int) -> bytes:
+        message = self._thumbnail_messages.pop((chat_id, message_id), None)
+        if message is None:
+            entity = self._chat_entities.get(chat_id)
+            if entity is None:
+                entity = await self.client.get_input_entity(chat_id)
+                self._chat_entities[chat_id] = entity
+            message = await self.client.get_messages(entity, ids=message_id)
+        if not getattr(getattr(message, "document", None), "thumbs", None):
+            return b""
+        data = await self.client.download_media(message, file=bytes, thumb=-1)
+        if not data:
+            raise ValueError("缩略图为空")
+        return bytes(data)
+
     async def load_video_thumbnails(
         self, request_id: int, chat_id: int, items: list[dict]
     ) -> None:
         """Load Telegram-provided thumbnails without downloading full videos."""
-        if request_id != self._thumbnail_request_id or not self.client:
-            return
+        await self.activate_thumbnails(request_id)
         if self._thumbnail_semaphore is None:
             self._thumbnail_semaphore = asyncio.Semaphore(2)
-        cache_dir = self.paths.data_dir / "thumbnails" / str(int(chat_id))
+        cache_dir = self.paths.data_dir / "thumbnails" / str(chat_id)
         for item in items:
             if request_id != self._thumbnail_request_id:
                 return
             message_id = int(item["message_id"])
-            key = (int(chat_id), message_id)
             cache_file = cache_dir / f"{message_id}.thumb"
-            try:
-                if cache_file.is_file() and cache_file.stat().st_size:
+            data = b""
+            error = ""
+            if not item.get("skip_thumb_cache"):
+                with contextlib.suppress(OSError):
                     data = await asyncio.to_thread(cache_file.read_bytes)
-                else:
-                    message = self._thumbnail_messages.get(key)
-                    if message is None:
-                        entity = self._chat_entities.get(int(chat_id))
-                        if entity is None:
-                            entity = await self.client.get_input_entity(int(chat_id))
-                            self._chat_entities[int(chat_id)] = entity
-                        message = await self.client.get_messages(entity, ids=message_id)
-                    document = getattr(message, "document", None)
-                    if not message or not getattr(document, "thumbs", None):
-                        self.thumbnail_ready.emit(
-                            request_id, chat_id, message_id, b"", "Telegram 未提供缩略图"
-                        )
-                        self._thumbnail_messages.pop(key, None)
-                        continue
-                    async with self._thumbnail_semaphore:
-                        downloaded = await self.client.download_media(
-                            message, file=bytes, thumb=-1
-                        )
-                    data = bytes(downloaded) if downloaded else b""
-                    if data:
-                        await asyncio.to_thread(
-                            self._write_thumbnail_cache, cache_file, data
-                        )
-                if request_id == self._thumbnail_request_id:
-                    self.thumbnail_ready.emit(
-                        request_id,
-                        chat_id,
-                        message_id,
-                        data,
-                        "" if data else "缩略图为空",
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                LOGGER.warning(
-                    "Thumbnail load failed request_id=%s chat_id=%s message_id=%s: %s",
-                    request_id,
-                    chat_id,
-                    message_id,
-                    exc,
-                )
-                if request_id == self._thumbnail_request_id:
-                    self.thumbnail_ready.emit(
-                        request_id, chat_id, message_id, b"", "缩略图加载失败"
-                    )
-            finally:
-                self._thumbnail_messages.pop(key, None)
+            if not data:
+                async with self._thumbnail_semaphore:
+                    for attempt in range(2):
+                        if request_id != self._thumbnail_request_id:
+                            return
+                        remaining = self._thumbnail_resume_at - time.monotonic()
+                        if remaining > 0:
+                            error = f"Telegram 限流，请在 {int(remaining) + 1} 秒后重试"
+                            break
+                        try:
+                            data = await asyncio.wait_for(
+                                self._fetch_thumbnail(chat_id, message_id), timeout=15
+                            )
+                            error = "" if data else "Telegram 未提供缩略图"
+                            break
+                        except FloodWaitError as exc:
+                            self._thumbnail_resume_at = time.monotonic() + exc.seconds
+                            error = f"Telegram 限流，请在 {exc.seconds} 秒后重试"
+                            break
+                        except Exception as exc:
+                            error = "缩略图加载超时" if isinstance(exc, TimeoutError) else "缩略图加载失败"
+                            LOGGER.warning("Thumbnail attempt %s failed: %s", attempt + 1, type(exc).__name__)
+                            if attempt == 0:
+                                await asyncio.sleep(0.5)
+                if data:
+                    try:
+                        await asyncio.to_thread(self._write_thumbnail_cache, cache_file, data)
+                    except OSError:
+                        LOGGER.warning("Could not save thumbnail cache")
+            if request_id == self._thumbnail_request_id:
+                self._thumbnail_messages.pop((chat_id, message_id), None)
+                self.thumbnail_ready.emit(request_id, chat_id, message_id, data, error)
 
     @staticmethod
     def _write_thumbnail_cache(cache_file: Path, data: bytes) -> None:

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
-from .cloud_catalog import classify_cloud_video
+from .cloud_catalog import CloudIndex, classify_cloud_video
 from .library import LibraryStore
 from .paths import AppPaths
 from .storage import Storage
@@ -41,6 +41,8 @@ class CloudLibraryDialog(QDialog):
         self.resize(1100, 640)
         layout = QVBoxLayout(self)
         self.summary = QLabel("云端清单尚未在本次运行中核对。")
+        self.summary.setObjectName("summaryLabel")
+        self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["视频或文件", "本地", "云端", "对应云端路径"])
@@ -64,20 +66,24 @@ class CloudLibraryDialog(QDialog):
         ):
             row.addWidget(button)
         layout.addLayout(row)
+        self.scan_button.setObjectName("primaryButton")
+        self.override_button.setObjectName("danger")
         self.scan_button.clicked.connect(self.scan_requested.emit)
         self.local_button.clicked.connect(lambda: self.refresh(scan_local=True))
         self.confirm_button.clicked.connect(self._confirm_selected)
         self.override_button.clicked.connect(self._override_selected)
         self.probe_button.clicked.connect(self.probe_requested.emit)
         self.plan_button.clicked.connect(self.plan_requested.emit)
-        self.refresh()
 
     def set_inventory(self, files: list[dict], verified: bool) -> None:
         self.files = list(files)
         self.verified = verified
-        self.refresh()
+        if self.isVisible():
+            self.refresh()
 
     def refresh(self, *, scan_local: bool = False) -> None:
+        downloads, uploads, _ = self.storage.transfer_snapshot()
+        index = CloudIndex(self.files)
         self.table.setRowCount(0)
         counts = {"confirmed": 0, "suspected": 0, "missing": 0, "unverified": 0}
         seen: set[tuple[int, int]] = set()
@@ -85,11 +91,11 @@ class CloudLibraryDialog(QDialog):
             for video in self.library.videos(int(chat["chat_id"])):
                 key = (int(video["chat_id"]), int(video["message_id"]))
                 seen.add(key)
-                record = self.storage.get_download(*key)
+                record = downloads.get(key)
                 source = Path(record["file_path"]) if record and record["file_path"] else None
                 local = bool(source and source.is_file())
                 kind, remote_path = classify_cloud_video(
-                    video, self.storage.get_upload(*key), self.files,
+                    video, uploads.get(key), index,
                     verified=self.verified,
                 )
                 counts[kind] += 1
@@ -110,13 +116,13 @@ class CloudLibraryDialog(QDialog):
             if key in seen:
                 continue
             source = Path(record["file_path"])
-            upload = self.storage.get_upload(*key)
+            upload = uploads.get(key)
             video = {
                 "chat_id": key[0], "message_id": key[1],
                 "chat_title": self.library.chat_title(key[0]) or (upload or {}).get("chat_title") or record["chat_title"],
                 "name": source.name, "size": int(record["file_size"]),
             }
-            kind, remote_path = classify_cloud_video(video, upload, self.files, verified=self.verified)
+            kind, remote_path = classify_cloud_video(video, upload, index, verified=self.verified)
             counts[kind] += 1
             self._add_row(
                 source.name, "存在" if source.is_file() else "已下载后删除",

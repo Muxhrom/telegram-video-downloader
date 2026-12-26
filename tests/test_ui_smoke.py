@@ -4,6 +4,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -66,6 +67,17 @@ def test_main_window_starts_and_worker_stops(tmp_path: Path) -> None:
         "extension": ".mp4",
     }
     window.add_videos(1, large_chat_id, [video], {}, False)
+    for page in (1, 2, 3, 4, 5, 0):
+        window.nav_group.button(page).click()
+        assert window.pages.currentIndex() == page
+    window.status_filter.setCurrentIndex(2)
+    assert window.table.isRowHidden(0)
+    window.status_filter.setCurrentIndex(0)
+    cell = window.table.visualItemRect(window.table.item(0, 0))
+    QTest.mouseClick(window.table.viewport(), Qt.LeftButton, pos=cell.center())
+    assert window.selected_videos() == [video]
+    window.clear_checks()
+    assert not window.selected_videos()
     window.video_search.setText("不匹配")
     assert window.table.isRowHidden(0)
     assert "均不符合当前筛选" in window.statusBar().currentMessage()

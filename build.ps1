@@ -39,6 +39,7 @@ $buildArgs = @(
     '-m'
     'PyInstaller'
     '--onefile'
+    '--collect-all=qtawesome'
     '--windowed'
     '--noconfirm'
     '--clean'

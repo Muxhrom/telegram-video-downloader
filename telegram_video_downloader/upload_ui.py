@@ -319,7 +319,12 @@ class CloudSettingsDialog(QDialog):
         self.resize(760, 430)
         self._saved_password = ""
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        heading = QLabel("云盘与上传设置")
+        heading.setObjectName("heading")
+        layout.addWidget(heading)
         form = QFormLayout()
+        form.setSpacing(12)
         self.openlist_status = QLabel("尚未检测")
         self.mount_status = QLabel("尚未检测")
         self.address = QLineEdit(f"http://127.0.0.1:{config.openlist_port}")
@@ -383,6 +388,8 @@ class CloudSettingsDialog(QDialog):
         ):
             row.addWidget(button)
         layout.addLayout(row)
+        self.save_button.setObjectName("primaryButton")
+        self.stop_button.setObjectName("danger")
         self.install_button.clicked.connect(self.install_requested.emit)
         self.start_button.clicked.connect(self.start_requested.emit)
         self.stop_button.clicked.connect(self.stop_requested.emit)

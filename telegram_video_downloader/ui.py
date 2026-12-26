@@ -39,8 +39,10 @@ from PySide6.QtWidgets import (
     QProgressBar,
 )
 
+from PySide6.QtWidgets import QStackedWidget, QHeaderView, QButtonGroup, QScrollArea
+from .theme import Badge, VideoCell, button, dropdown, overflow, icon
 from .config import AppConfig
-from .cloud_catalog import classify_cloud_video
+from .cloud_catalog import CloudIndex, classify_cloud_video
 from .cloud_ui import CloudLibraryDialog
 from .compression_service import PROFILES, CompressionWorker
 from .credentials import delete_api_hash, load_api_hash
@@ -77,28 +79,34 @@ def human_duration(seconds: float) -> str:
 class ChatRowDelegate(QStyledItemDelegate):
     """Paint chat names on as many lines as the current sidebar needs."""
 
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.plane = icon("paper-plane-tilt", "white")
+
     def paint(self, painter: QPainter, option, index) -> None:
         painter.save()
         bounds = option.rect.adjusted(5, 3, -5, -3)
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#d9f3f2" if selected else "#edf4f5" if hovered else "#ffffff"))
+        painter.setBrush(QColor("#dceaff" if selected else "#ebf1fa" if hovered else "#f7f9fd"))
         painter.drawRoundedRect(bounds, 9, 9)
-        if selected:
-            painter.setBrush(QColor("#118c8e"))
-            painter.drawRoundedRect(QRect(bounds.left(), bounds.top() + 8, 4, bounds.height() - 16), 2, 2)
+        painter.setRenderHint(QPainter.Antialiasing)
+        circle = QRect(bounds.left()+9, bounds.center().y()-15, 30, 30)
+        painter.setBrush(QColor("#5995ef" if selected else "#97a7be"))
+        painter.drawEllipse(circle)
+        self.plane.paint(painter, circle.adjusted(8, 7, -7, -8))
         title = str(index.data(Qt.UserRole + 1) or "")
         kind = str(index.data(Qt.UserRole + 2) or "")
         title_font = QFont(option.font)
         title_font.setWeight(QFont.DemiBold)
         painter.setFont(title_font)
         painter.setPen(QColor("#0f4546" if selected else "#1b3038"))
-        text_rect = bounds.adjusted(16, 10, -13, -28)
-        painter.drawText(text_rect, Qt.TextWordWrap | Qt.AlignTop, title)
+        text_rect = bounds.adjusted(49, 10, -13, -28)
+        painter.drawText(text_rect, Qt.TextWordWrap | Qt.TextWrapAnywhere | Qt.AlignTop, title)
         painter.setFont(option.font)
         painter.setPen(QColor("#42757b" if selected else "#73858c"))
-        painter.drawText(bounds.adjusted(16, 0, -13, -10), Qt.AlignBottom, kind)
+        painter.drawText(bounds.adjusted(49, 0, -13, -10), Qt.AlignBottom, kind)
         painter.restore()
 
 
@@ -108,7 +116,7 @@ class ChatListWidget(QListWidget):
         self.resize_rows()
 
     def resize_rows(self) -> None:
-        width = max(120, self.viewport().width() - 48)
+        width = max(120, self.viewport().width() - 84)
         font = QFont(self.font())
         font.setWeight(QFont.DemiBold)
         metrics = QFontMetrics(font)
@@ -116,9 +124,9 @@ class ChatListWidget(QListWidget):
             item = self.item(index)
             title = str(item.data(Qt.UserRole + 1) or "")
             title_height = metrics.boundingRect(
-                QRect(0, 0, width, 10000), Qt.TextWordWrap, title
+                QRect(0, 0, width, 10000), Qt.TextWordWrap | Qt.TextWrapAnywhere, title
             ).height()
-            item.setSizeHint(QSize(0, max(66, title_height + 42)))
+            item.setSizeHint(QSize(0, max(70, title_height + 44)))
 
 
 class LoginDialog(QDialog):
@@ -419,10 +427,13 @@ class DownloadManagerDialog(QDialog):
             payload = self.table.item(row, self.NAME_COLUMN).data(Qt.UserRole)
             item = payload["item"]
             key = (int(item["chat_id"]), int(item["message_id"]))
-            if self._states.get(key) in {"failed", "cancelled"}:
+            if self._states.get(key) in {"failed", "cancelled", "compression_failed"}:
                 jobs.append(payload)
         if jobs:
-            self.retry_requested.emit(jobs)
+            if getattr(self, "compression_mode", False):
+                self.compression_requested.emit([job["item"] for job in jobs], self.compression_profile.currentData())
+            else:
+                self.retry_requested.emit(jobs)
 
     def _open_selected_directory(self) -> None:
         rows = self._selected_rows()
@@ -460,10 +471,16 @@ class DownloadManagerDialog(QDialog):
         for state in self._states.values():
             if state in counts:
                 counts[state] += 1
+        if getattr(self, "compression_mode", False):
+            self.summary_label.setText(
+                "等待 {compression_queued}    压缩中 {compressing}    已压缩 {completed_compression}    "
+                "失败 {compression_failed}    已取消 {cancelled}    无需压缩 {not_smaller}".format(**counts)
+            )
+            return
         total_speed = sum(self._speeds.values())
         self.summary_label.setText(
             "等待 {queued} ｜ 下载中 {downloading} ｜ 已完成 {completed} ｜ "
-            "失败 {failed} ｜ 已取消 {cancelled} ｜ 压缩中 {compressing} ｜ 已压缩 {completed_compression} ｜ 总速度 {speed}/s".format(
+            "失败 {failed} ｜ 已取消 {cancelled} ｜ 总速度 {speed}/s".format(
                 **counts,
                 speed=human_size(int(total_speed)),
             )
@@ -487,6 +504,11 @@ class MainWindow(QMainWindow):
         self.current_chat: dict | None = None
         self.video_page_state: dict = {}
         self.video_request_id = 0
+        self._missing_thumbs: dict[int, dict] = {}
+        self._loading_thumbs: set[int] = set()
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.timeout.connect(self._load_next_thumbnails)
         self.reached_end = False
         self._scan_in_progress = False
         self.queue_paused = False
@@ -499,11 +521,22 @@ class MainWindow(QMainWindow):
         self._telegram_ready = False
         self._refresh_in_progress = False
         self._cloud_files = self.library.cloud_files()
+        self._cloud_index = CloudIndex(self._cloud_files)
         self._cloud_verified = False
         self._cloud_review: dict[tuple[int, int], dict] = {}
         self._rename_probe_ok = False
         self._build_ui()
         self.download_manager = DownloadManagerDialog(self)
+        self.compression_manager = DownloadManagerDialog(self)
+        self.compression_manager.compression_mode = True
+        self.compression_manager.notice.connect(self.show_notice)
+        self.compression_manager.cancel_requested.connect(
+            lambda keys: self.compression_worker.submit("cancel_compressions", keys)
+        )
+        self.compression_manager.compression_pause_requested.connect(self.toggle_compression_pause)
+        self.compression_manager.compression_requested.connect(
+            lambda items, profile: self.compression_worker.submit("enqueue_compressions", items, profile)
+        )
         self._restore_download_manager_tasks()
         self.download_manager.cancel_requested.connect(
             lambda keys: self.worker.submit("cancel_downloads", keys)
@@ -524,6 +557,7 @@ class MainWindow(QMainWindow):
         self._restore_upload_manager_tasks()
         self.cloud_library = CloudLibraryDialog(paths, self.storage, self.library, self)
         self.cloud_settings = CloudSettingsDialog(config, self)
+        self._build_pages()
         self._connect_upload_ui()
         self._build_tray()
         self._connect_worker()
@@ -542,32 +576,32 @@ class MainWindow(QMainWindow):
         central = QWidget()
         outer = QVBoxLayout(central)
 
-        top = QHBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.settings_page = QWidget()
+        top = QVBoxLayout(self.settings_page)
+        top.setContentsMargins(28, 24, 28, 24)
+        top.setSpacing(12)
+        heading = QLabel("设置")
+        heading.setObjectName("heading")
+        top.addWidget(heading)
+        top.addWidget(QLabel("Telegram 账号与网络"))
         self.connection_label = QLabel("● 未连接")
         self.login_button = QPushButton("登录 / 重连")
         self.logout_button = QPushButton("退出账号")
         self.proxy_button = QPushButton("测试代理")
         self.log_button = QPushButton("打开日志")
-        self.download_manager_button = QPushButton("下载管理")
-        self.upload_manager_button = QPushButton("上传管理")
-        self.compression_button = QPushButton("压缩所选已下载")
-        self.cloud_settings_button = QPushButton("云盘设置")
-        self.cloud_library_button = QPushButton("云盘清单")
-        top.addWidget(self.connection_label)
+        self.cloud_settings_button = button("云盘与上传设置", "cloud")
+        self.logout_button.setObjectName("danger")
+        for control, glyph in ((self.login_button, "user"), (self.proxy_button, "wifi-high"), (self.log_button, "folder-open"),
+                               (self.cloud_settings_button, "cloud"), (self.logout_button, "sign-out")):
+            control.setIcon(icon(glyph))
+            control.setFixedWidth(260)
+            top.addWidget(control)
         top.addStretch()
-        top.addWidget(self.proxy_button)
-        top.addWidget(self.log_button)
-        top.addWidget(self.download_manager_button)
-        top.addWidget(self.upload_manager_button)
-        top.addWidget(self.compression_button)
-        top.addWidget(self.cloud_settings_button)
-        top.addWidget(self.cloud_library_button)
-        top.addWidget(self.login_button)
-        top.addWidget(self.logout_button)
-        outer.addLayout(top)
-
         self.notice_label = QLabel()
         self.notice_label.setWordWrap(True)
+        self.notice_label.setTextFormat(Qt.PlainText)
         self.notice_label.setMinimumHeight(38)
         self.notice_label.setContentsMargins(12, 7, 12, 7)
         self.notice_timer = QTimer(self)
@@ -579,11 +613,11 @@ class MainWindow(QMainWindow):
         self.main_splitter = splitter
         left = QWidget()
         left.setObjectName("chatSidebar")
-        left.setMinimumWidth(300)
+        left.setMinimumWidth(210)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(12, 14, 12, 12)
         left_layout.setSpacing(10)
-        sidebar_heading = QLabel("会话")
+        sidebar_heading = QLabel("Telegram 会话")
         sidebar_heading.setObjectName("chatSidebarHeading")
         left_layout.addWidget(sidebar_heading)
         self.chat_count_label = QLabel("正在读取会话…")
@@ -595,7 +629,8 @@ class MainWindow(QMainWindow):
         self.chat_list = ChatListWidget()
         self.chat_list.setObjectName("chatList")
         self.chat_list.setItemDelegate(ChatRowDelegate(self.chat_list))
-        self.chat_list.setSpacing(3)
+        self.chat_list.setSpacing(0)
+        self.chat_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.chat_list.setMouseTracking(True)
         left_layout.addWidget(self.chat_search)
         left_layout.addWidget(self.chat_list)
@@ -603,6 +638,10 @@ class MainWindow(QMainWindow):
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(16, 16, 16, 12)
+        right_layout.setSpacing(12)
+        library_row = QHBoxLayout()
+        right_layout.addLayout(library_row)
         filter_row = QHBoxLayout()
         self.video_search = QLineEdit()
         self.video_search.setPlaceholderText("按视频名称筛选…")
@@ -612,23 +651,37 @@ class MainWindow(QMainWindow):
         self.date_from.setCalendarPopup(True)
         self.date_to.setCalendarPopup(True)
         filter_row.addWidget(self.video_search, 1)
-        filter_row.addWidget(self.date_filter)
-        filter_row.addWidget(QLabel("从"))
-        filter_row.addWidget(self.date_from)
-        filter_row.addWidget(QLabel("到"))
-        filter_row.addWidget(self.date_to)
+        for search in (self.video_search, self.chat_search):
+            search.setClearButtonEnabled(True)
+            search.addAction(icon("magnifying-glass"), QLineEdit.LeadingPosition)
+        self.date_menu = dropdown("日期范围", "calendar", [self.date_filter, self.date_from, self.date_to])
+        filter_row.addWidget(self.date_menu)
+        self.status_filter = QComboBox()
+        self.status_filter.addItems(["全部状态", "未下载", "本地可用", "云端已确认", "云端待核对", "失败"])
+        self.status_filter.currentIndexChanged.connect(self.filter_videos)
+        filter_row.addWidget(self.status_filter)
         right_layout.addLayout(filter_row)
-
-        library_row = QHBoxLayout()
-        self.refresh_videos_button = QPushButton("检查新视频")
+        self.refresh_videos_button = button("检查新视频", "arrows-clockwise", True)
         self.rescan_videos_button = QPushButton("重新核对历史")
         self.cache_status_label = QLabel("尚无视频缓存")
+        self.cache_status_label.setWordWrap(True)
+        self.cache_status_label.setMinimumWidth(100)
+        self.cache_status_label.setObjectName("muted")
+        self.chat_title = QLabel("选择会话")
+        self.chat_title.setTextFormat(Qt.PlainText)
+        self.chat_title.setWordWrap(True)
+        self.chat_title.setMaximumHeight(60)
+        self.chat_title.setObjectName("heading")
+        self.chat_kind = QLabel()
+        self.chat_kind.setObjectName("muted")
+        titles = QVBoxLayout()
+        titles.addWidget(self.chat_title)
+        meta = QHBoxLayout()
+        meta.addWidget(self.chat_kind)
+        meta.addWidget(self.cache_status_label, 1)
+        titles.addLayout(meta)
+        library_row.addLayout(titles, 1)
         library_row.addWidget(self.refresh_videos_button)
-        library_row.addWidget(self.rescan_videos_button)
-        library_row.addWidget(self.cache_status_label, 1)
-        right_layout.addLayout(library_row)
-
-        auto_row = QHBoxLayout()
         self.auto_checkbox = QCheckBox("自动下载这个群聊之后出现的新视频")
         self.auto_compress_checkbox = QCheckBox("下载完成后自动压缩")
         self.auto_compress_checkbox.setChecked(self.config.auto_compress)
@@ -640,14 +693,16 @@ class MainWindow(QMainWindow):
         self.directory_edit.setReadOnly(True)
         self.directory_button = QPushButton("选择保存目录")
         self.refresh_names_button = QPushButton("刷新已下载标记")
-        auto_row.addWidget(self.auto_checkbox)
-        auto_row.addWidget(self.auto_compress_checkbox)
-        auto_row.addWidget(self.compression_profile)
-        auto_row.addWidget(self.directory_edit, 1)
-        auto_row.addWidget(self.directory_button)
-        auto_row.addWidget(self.refresh_names_button)
-        right_layout.addLayout(auto_row)
-
+        self.directory_edit.setMinimumWidth(320)
+        self.chat_options = dropdown("会话设置", "gear", [
+            self.auto_checkbox, QLabel("当前会话保存目录"), self.directory_edit, self.directory_button,
+        ])
+        top.insertWidget(top.count()-2, QLabel("全局压缩设置"))
+        top.insertWidget(top.count()-2, self.auto_compress_checkbox)
+        self.compression_profile.setFixedWidth(260)
+        top.insertWidget(top.count()-2, self.compression_profile)
+        library_row.addWidget(self.chat_options)
+        library_row.addWidget(overflow([("当前会话", [self.rescan_videos_button, self.refresh_names_button])]))
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
             [
@@ -666,66 +721,90 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(88)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        for column, width in enumerate((55, 145, 330, 90, 95, 145, 150, 105, 105)):
+        self.table.verticalHeader().setDefaultSectionSize(78)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(False)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setColumnHidden(6, True)
+        self.table.setHorizontalHeaderLabels(["选", "预览", "视频名称", "类型", "大小", "日期", "来源", "本地状态", "云端状态"])
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(32)
+        for column, width in enumerate((36, 112, 220, 82, 88, 106, 0, 112, 114)):
             self.table.setColumnWidth(column, width)
+        header.setSectionResizeMode(2, QHeaderView.Interactive)
+        header.geometriesChanged.connect(self._fit_video_name)
+        header.sectionResized.connect(self._fit_video_name)
+        for column in (7, 8):
+            self.table.setItemDelegateForColumn(column, Badge(self.table))
+        self.table.setItemDelegate(VideoCell(self.table))
+        self.table.itemChanged.connect(self._schedule_actions)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.filter_timer = QTimer(self)
+        self.filter_timer.setSingleShot(True)
+        self.filter_timer.timeout.connect(self.filter_videos)
+        self.action_timer = QTimer(self)
+        self.action_timer.setSingleShot(True)
+        self.action_timer.timeout.connect(self._update_actions)
         self.table.cellDoubleClicked.connect(self.show_thumbnail_preview)
         right_layout.addWidget(self.table, 1)
 
         action_row = QHBoxLayout()
-        self.select_all_button = QPushButton("全选")
-        self.invert_button = QPushButton("反选")
+        self.select_all_button = QPushButton("全选可见视频")
+        self.invert_button = QPushButton("反选可见视频")
         self.download_button = QPushButton("下载所选")
         self.download_button.setObjectName("primaryButton")
         self.redownload_button = QPushButton("重新下载所选")
         self.upload_button = QPushButton("上传所选已下载")
         self.compress_selected_button = QPushButton("压缩所选已下载")
-        self.pause_button = QPushButton("暂停队列")
         self.cancel_button = QPushButton("取消所选任务")
         self.open_button = QPushButton("打开下载目录")
         self.more_button = QPushButton("加载更多")
-        for button in (
-            self.select_all_button,
-            self.invert_button,
-            self.download_button,
-            self.redownload_button,
-            self.upload_button,
-            self.compress_selected_button,
-            self.pause_button,
-            self.cancel_button,
-            self.open_button,
-            self.more_button,
-        ):
-            action_row.addWidget(button)
-        right_layout.addLayout(action_row)
-        bulk_row = QHBoxLayout()
-        bulk_row.addWidget(QLabel("历史下载批量操作"))
+        self.more_button.setFlat(True)
+        right_layout.addWidget(self.more_button, 0, Qt.AlignCenter)
+        self.selection_label = QLabel("已选 0 项")
+        action_row.addWidget(self.selection_label)
+        self.compress_selected_button.setText("压缩所选")
+        self.upload_button.setText("上传所选")
+        for control, symbol in ((self.download_button, "download-simple"), (self.compress_selected_button, "cube"), (self.upload_button, "upload-simple")):
+            control.setIcon(icon(symbol, "white" if control == self.download_button else "#445064"))
+            action_row.addWidget(control)
         self.select_downloaded_button = QPushButton("选中已下载")
         self.compress_all_downloaded_button = QPushButton("压缩全部已下载")
         self.upload_all_downloaded_button = QPushButton("上传全部已下载")
         self.refresh_downloaded_button = QPushButton("刷新本地状态")
-        for button in (self.select_downloaded_button, self.compress_all_downloaded_button, self.upload_all_downloaded_button, self.refresh_downloaded_button):
-            bulk_row.addWidget(button)
-        bulk_row.addStretch()
-        right_layout.addLayout(bulk_row)
+        clear = QPushButton("取消全部勾选")
+        clear.clicked.connect(self.clear_checks)
+        action_row.addWidget(overflow([
+            ("当前会话", [self.select_all_button, self.invert_button, clear, self.select_downloaded_button, self.open_button]),
+            ("已勾选视频", [self.redownload_button, self.cancel_button]),
+            ("全部历史下载", [self.compress_all_downloaded_button, self.upload_all_downloaded_button, self.refresh_downloaded_button]),
+        ]))
+        action_row.addStretch()
+        right_layout.addLayout(action_row)
         self.overall_progress = QProgressBar()
-        self.overall_progress.setFormat("当前任务总体进度 %p%")
+        self.overall_progress.setFormat("下载进度 %p%")
+        self.overall_progress.hide()
         right_layout.addWidget(self.overall_progress)
+        self._update_actions()
         splitter.addWidget(right)
-        saved_sidebar_width = self.library.get_state("chat_sidebar_width", "350")
+        saved_sidebar_width = self.library.get_state("chat_sidebar_width", "270")
         try:
-            sidebar_width = max(300, min(520, int(saved_sidebar_width)))
+            sidebar_width = max(210, min(520, int(saved_sidebar_width)))
         except ValueError:
             sidebar_width = 350
-        splitter.setSizes([sidebar_width, 1440 - sidebar_width])
+        splitter.setSizes([sidebar_width, 1270 - sidebar_width])
         self._sidebar_save_timer = QTimer(self)
         self._sidebar_save_timer.setSingleShot(True)
         self._sidebar_save_timer.timeout.connect(
             lambda: self.library.set_state("chat_sidebar_width", str(splitter.sizes()[0]))
         )
         splitter.splitterMoved.connect(lambda *_: self._sidebar_save_timer.start(500))
-        outer.addWidget(splitter, 1)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(splitter)
+        self.shell = QHBoxLayout()
+        self.shell.setSpacing(0)
+        outer.addLayout(self.shell, 1)
         self.setCentralWidget(central)
         self.statusBar().hide()
         self.show_notice("请先启动 Clash，然后登录 Telegram。", "info", 0)
@@ -734,12 +813,8 @@ class MainWindow(QMainWindow):
         self.logout_button.clicked.connect(self.logout)
         self.proxy_button.clicked.connect(self.test_proxy)
         self.log_button.clicked.connect(self.open_log_directory)
-        self.download_manager_button.clicked.connect(self.show_download_manager)
-        self.upload_manager_button.clicked.connect(self.show_upload_manager)
-        self.compression_button.clicked.connect(self.compression_selected)
         self.compress_selected_button.clicked.connect(self.compression_selected)
         self.cloud_settings_button.clicked.connect(self.show_cloud_settings)
-        self.cloud_library_button.clicked.connect(self.show_cloud_library)
         self.chat_search.textChanged.connect(self.filter_chats)
         self.chat_list.currentItemChanged.connect(self.chat_changed)
         self.video_search.textChanged.connect(self.filter_videos)
@@ -756,7 +831,6 @@ class MainWindow(QMainWindow):
         self.download_button.clicked.connect(self.download_selected)
         self.redownload_button.clicked.connect(self.redownload_selected)
         self.upload_button.clicked.connect(self.upload_selected)
-        self.pause_button.clicked.connect(self.toggle_pause)
         self.cancel_button.clicked.connect(self.cancel_selected)
         self.open_button.clicked.connect(self.open_directory)
         self.more_button.clicked.connect(self.load_more)
@@ -766,6 +840,148 @@ class MainWindow(QMainWindow):
         self.compress_all_downloaded_button.clicked.connect(self.compress_all_downloaded)
         self.upload_all_downloaded_button.clicked.connect(self.upload_all_downloaded)
         self.refresh_downloaded_button.clicked.connect(self.refresh_all_downloaded_status)
+
+    def _fit_video_name(self, *_):
+        width = self.table.viewport().width()
+        others = sum(self.table.columnWidth(i) for i in (0, 1, 3, 4, 5, 7, 8))
+        target = max(140, width - others)
+        if self.table.columnWidth(2) != target:
+            self.table.setColumnWidth(2, target)
+
+    def _build_pages(self):
+        rail = QWidget()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(164)
+        nav = QVBoxLayout(rail)
+        nav.setContentsMargins(10, 22, 10, 18)
+        nav.setSpacing(5)
+        self.nav_group = QButtonGroup(self)
+        for index, (title, glyph) in enumerate([
+            ("视频浏览", "play"), ("下载管理", "download-simple"), ("压缩管理", "cube"),
+            ("上传管理", "upload-simple"), ("云盘清单", "cloud"), ("设置", "gear"),
+        ]):
+            if index == 5:
+                nav.addStretch()
+            entry = button("  " + title, glyph)
+            entry.setObjectName("nav")
+            entry.setCheckable(True)
+            self.nav_group.addButton(entry, index)
+            nav.addWidget(entry)
+        self.nav_group.idClicked.connect(self.navigate)
+        self.connection_label.setWordWrap(True)
+        self.connection_label.setMargin(12)
+        nav.addWidget(self.connection_label)
+        self.shell.addWidget(rail)
+        body = QVBoxLayout()
+        body.setSpacing(0)
+        self.shell.addLayout(body, 1)
+        body.addWidget(self.notice_label)
+        body.addWidget(self.pages, 1)
+        self.tasks = QLabel()
+        self.tasks.setObjectName("muted")
+        self.tasks.setContentsMargins(18, 9, 12, 10)
+        body.addWidget(self.tasks)
+        self.task_timer = QTimer(self)
+        self.task_timer.timeout.connect(self._task_counts)
+        self.task_timer.start(800)
+        self._task_counts()
+        self.download_manager.compression_pause_button.hide()
+        self.download_manager.cancel_button.setObjectName("danger")
+        self.compression_manager.cancel_button.setObjectName("danger")
+        self.upload_manager.cancel_button.setObjectName("danger")
+        cm = self.compression_manager
+        cm.setWindowTitle("压缩管理")
+        cm.table.horizontalHeaderItem(5).setText("已处理 / 总大小")
+        cm.summary_label.setText("暂无压缩任务")
+        for control in (cm.priority_button, cm.pause_button, cm.compression_button):
+            control.hide()
+        for page in (self.download_manager, cm, self.upload_manager, self.cloud_library):
+            page.setWindowFlags(Qt.Widget)
+            page.setObjectName("page")
+            page.table.setShowGrid(False)
+            page.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+            page.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+            page.table.verticalHeader().setVisible(False)
+            if hasattr(page, "close_button"):
+                page.close_button.hide()
+            heading = QLabel(page.windowTitle())
+            heading.setObjectName("heading")
+            page.layout().insertWidget(0, heading)
+            page.layout().setContentsMargins(20, 20, 20, 16)
+            page.layout().setSpacing(14)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QScrollArea.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            self.pages.addWidget(scroll)
+        self.pages.addWidget(self.settings_page)
+        self.cloud_settings.setWindowFlags(Qt.Widget)
+        self.cloud_settings.close_button.setText("返回设置")
+        self.cloud_settings.close_button.clicked.disconnect()
+        self.cloud_settings.close_button.clicked.connect(lambda: self.navigate(5))
+        cloud_scroll = QScrollArea()
+        cloud_scroll.setFrameShape(QScrollArea.NoFrame)
+        cloud_scroll.setWidgetResizable(True)
+        cloud_scroll.setWidget(self.cloud_settings)
+        self.pages.addWidget(cloud_scroll)
+        self.navigate(0)
+
+    def navigate(self, index):
+        self.pages.setCurrentIndex(index)
+        self.nav_group.button(index).setChecked(True)
+        if index == 4:
+            self.cloud_library.set_inventory(self._cloud_files, self._cloud_verified)
+
+    def _task_counts(self):
+        downloads = sum(v in ("queued", "downloading") for v in self.download_manager._states.values())
+        compressed = sum(v in ("compression_queued", "compressing") for v in self.compression_manager._states.values())
+        uploads = sum(v in ("queued", "processing", "uploading") for v in self.upload_manager._states.values())
+        self.tasks.setText(f"下载 {downloads} 项      ·      压缩 {compressed} 项      ·      上传 {uploads} 项")
+        self.overall_progress.setVisible(bool(downloads))
+
+    def _matches_status(self, row):
+        local = self.table.item(row, 7).text()
+        cloud = self.table.item(row, 8).text()
+        return (True, local == "未下载", local.startswith(("本地存在", "已下载", "已完成", "目录中已存在", "压缩")),
+                cloud in ("云端已确认", "已上传"), "待核对" in cloud,
+                "失败" in local + cloud)[self.status_filter.currentIndex()]
+
+    def _schedule_actions(self, item):
+        if item.column() == 0:
+            self.table.viewport().update()
+        if item.column() in (7, 8) and self.status_filter.currentIndex():
+            self.filter_timer.start(50)
+        if item.column() in (0, 7, 8):
+            self.action_timer.start(0)
+
+    def clear_checks(self):
+        for row in range(self.table.rowCount()):
+            self.table.item(row, 0).setCheckState(Qt.Unchecked)
+
+    def _update_actions(self):
+        selected = []
+        hidden = 0
+        for row in range(self.table.rowCount()):
+            check = self.table.item(row, 0)
+            if check.checkState() == Qt.Checked:
+                selected.append(row)
+                hidden += int(self.table.isRowHidden(row))
+        text = f"已选 {len(selected)} 项"
+        self.selection_label.setText(text + (f"（含隐藏 {hidden} 项）" if hidden else ""))
+        local = any(self.table.item(row, 7).text().startswith(("本地存在", "已下载", "已完成", "压缩失败", "压缩已取消", "压缩结果")) for row in selected)
+        self.download_button.setEnabled(self._telegram_ready and any(
+            not self.table.item(row, 7).text().startswith(("本地存在", "已下载", "已完成", "目录中已存在", "下载中", "等待下载"))
+            for row in selected
+        ))
+        self.redownload_button.setEnabled(bool(selected) and self._telegram_ready)
+        self.cancel_button.setEnabled(bool(selected))
+        self.compress_selected_button.setEnabled(local)
+        self.upload_button.setEnabled(local)
+        self.chat_options.setEnabled(bool(self.current_chat))
+        self.rescan_videos_button.setEnabled(bool(self.current_chat) and self._telegram_ready and not self._scan_in_progress)
+        self.refresh_names_button.setEnabled(bool(self.current_chat))
+        self.more_button.setEnabled(bool(self.current_chat) and self._telegram_ready and not self.reached_end and not self._scan_in_progress)
+        self.refresh_videos_button.setEnabled(bool(self.current_chat) and self._telegram_ready and not self._refresh_in_progress)
 
     def _build_tray(self) -> None:
         icon = QApplication.windowIcon()
@@ -814,10 +1030,10 @@ class MainWindow(QMainWindow):
         self.worker.connection_changed.connect(self.set_connection)
         self.compression_worker.status.connect(self.show_notice)
         self.compression_worker.error.connect(self.show_error)
-        self.compression_worker.compression_job.connect(self.download_manager.add_compression_job)
+        self.compression_worker.compression_job.connect(self.compression_manager.add_compression_job)
         self.compression_worker.compression_state.connect(self.update_compression_state)
-        self.compression_worker.compression_progress.connect(self.download_manager.update_progress)
-        self.compression_worker.compression_metrics.connect(self.download_manager.update_metrics)
+        self.compression_worker.compression_progress.connect(self.compression_manager.update_progress)
+        self.compression_worker.compression_metrics.connect(self.compression_manager.update_metrics)
 
     def _connect_upload_ui(self) -> None:
         self.upload_manager.cancel_requested.connect(
@@ -914,12 +1130,19 @@ class MainWindow(QMainWindow):
             self.config.phone = ""
             self.config.save(self.paths.config_file)
             self.chat_list.clear()
+            self.current_chat = None
+            self.chat_title.setText("选择会话")
+            self.chat_kind.clear()
+            self.cache_status_label.setText("尚无视频缓存")
             self.table.setRowCount(0)
+            self._missing_thumbs.clear()
+            self._loading_thumbs.clear()
             self._row_by_key.clear()
 
     def set_connection(self, connected: bool, text: str) -> None:
         if not connected:
             self._telegram_ready = False
+        self.action_timer.start(0)
         color = "#16803a" if connected else "#b42318"
         self.connection_label.setText(f"● {text}")
         self.connection_label.setStyleSheet(f"color: {color}; font-weight: bold")
@@ -970,6 +1193,12 @@ class MainWindow(QMainWindow):
         if not from_cache:
             self.library.save_chats(chats)
             self._telegram_ready = True
+            self.action_timer.start(0)
+            for mid in self._missing_thumbs:
+                row = self._row_by_key.get((displayed_chat, mid))
+                if row is not None:
+                    self.table.cellWidget(row, 1).setText("等待加载")
+            self._thumb_timer.start(0)
             self.upload_worker.submit("reconcile_local_downloads")
         self.chat_list.blockSignals(True)
         self.chat_list.clear()
@@ -1014,9 +1243,17 @@ class MainWindow(QMainWindow):
         if not current:
             return
         self.current_chat = current.data(Qt.UserRole)
+        self.chat_title.setText(self.current_chat["title"])
+        self.chat_title.setToolTip(self.current_chat["title"])
+        self.chat_kind.setText(self.current_chat.get("kind", "") + "  ·")
+        self.action_timer.start(0)
         chat_id = int(self.current_chat["chat_id"])
         self.library.set_state("last_chat_id", str(chat_id))
         self.video_request_id += 1
+        self._missing_thumbs.clear()
+        self._loading_thumbs.clear()
+        if self._telegram_ready:
+            self.worker.submit("activate_thumbnails", self.video_request_id)
         self.video_search.clear()
         self.table.setRowCount(0)
         self._row_by_key.clear()
@@ -1102,6 +1339,7 @@ class MainWindow(QMainWindow):
             return
         self.table.setRowCount(0)
         self._row_by_key.clear()
+        self._missing_thumbs.clear()
         self.add_videos(request_id, chat_id, videos, state, True, from_cache=True)
         self.cache_status_label.setText(f"历史核对完成 · {len(videos)} 个视频")
         self.show_notice(f"历史核对完成：{len(videos)} 个视频。", "success")
@@ -1136,6 +1374,8 @@ class MainWindow(QMainWindow):
             or chat_id != self.current_chat["chat_id"]
         ):
             return
+        if videos:
+            downloads, uploads, compressed = self.storage.transfer_snapshot(chat_id)
         for video in videos:
             key = (int(video["chat_id"]), int(video["message_id"]))
             if key in self._row_by_key:
@@ -1147,9 +1387,10 @@ class MainWindow(QMainWindow):
             check.setCheckState(Qt.Unchecked)
             check.setData(Qt.UserRole, video)
             self.table.setItem(row, 0, check)
-            preview = QLabel("加载中…")
+            preview = QLabel("加载中…" if self._telegram_ready else "待连接")
+            self._missing_thumbs[key[1]] = video
             preview.setAlignment(Qt.AlignCenter)
-            preview.setMinimumSize(128, 72)
+            preview.setMinimumSize(96, 56)
             preview.setStyleSheet(
                 "color: #6b7280; background: #eef2f5; border-radius: 6px;"
             )
@@ -1160,11 +1401,13 @@ class MainWindow(QMainWindow):
                 human_size(video["size"]),
                 datetime.fromisoformat(video["date"]).astimezone().strftime("%Y-%m-%d %H:%M"),
                 video["chat_title"],
-                self._download_label(key),
-                self._upload_label(key),
+                self._download_label(downloads.get(key), compressed.get(key)),
+                self._upload_label(video, uploads.get(key)),
             )
             for column, value in enumerate(values, start=2):
                 self.table.setItem(row, column, QTableWidgetItem(value))
+                self.table.item(row, column).setToolTip(value)
+            self.table.item(row, 2).setToolTip(video["name"])
             self._row_by_key[key] = row
             self._apply_existing_mark(row)
         if videos:
@@ -1172,11 +1415,14 @@ class MainWindow(QMainWindow):
             self._rebuild_row_index()
             if from_cache:
                 for video in videos:
-                    thumb = self.paths.data_dir / "thumbnails" / str(chat_id) / f"{video['message_id']}.thumb"
-                    if thumb.is_file():
-                        self.set_video_thumbnail(request_id, chat_id, int(video["message_id"]), thumb.read_bytes(), "")
-            elif self._telegram_ready:
-                self.worker.submit("load_video_thumbnails", request_id, chat_id, list(videos))
+                    mid = int(video["message_id"])
+                    thumb = self.paths.data_dir / "thumbnails" / str(chat_id) / f"{mid}.thumb"
+                    try:
+                        if thumb.is_file():
+                            self.set_video_thumbnail(request_id, chat_id, mid, thumb.read_bytes(), "")
+                    except OSError:
+                        continue
+            self._thumb_timer.start(0)
         if finished:
             self.video_page_state = page_state
             self.reached_end = bool(page_state.get("reached_end", False))
@@ -1184,6 +1430,32 @@ class MainWindow(QMainWindow):
             self.more_button.setEnabled(not self.reached_end)
             self.more_button.setText("已到最早视频" if self.reached_end else "加载更多")
         self.filter_videos()
+
+    def _load_next_thumbnails(self) -> None:
+        if not self._telegram_ready or not self.current_chat or self._really_quit:
+            return
+        chat_id = int(self.current_chat["chat_id"])
+        # Re-evaluate the viewport after each completion, including after scrolling.
+        top = max(0, self.table.rowAt(0))
+        bottom = self.table.rowAt(self.table.viewport().height() - 1)
+        if bottom < 0:
+            bottom = self.table.rowCount() - 1
+        while self._missing_thumbs and len(self._loading_thumbs) < 2:
+            mid = next(iter(self._missing_thumbs))
+            for row in range(top, bottom + 1):
+                if self.table.isRowHidden(row):
+                    continue
+                candidate = int(self.table.item(row, 0).data(Qt.UserRole)["message_id"])
+                if candidate in self._missing_thumbs:
+                    mid = candidate
+                    break
+            video = self._missing_thumbs.pop(mid)
+            if mid in self._loading_thumbs:
+                continue
+            self._loading_thumbs.add(mid)
+            row = self._row_by_key[(chat_id, mid)]
+            self.table.cellWidget(row, 1).setText("加载中…")
+            self.worker.submit("load_video_thumbnails", self.video_request_id, chat_id, [video])
 
     def set_video_thumbnail(
         self,
@@ -1199,6 +1471,9 @@ class MainWindow(QMainWindow):
             or int(chat_id) != int(self.current_chat["chat_id"])
         ):
             return
+        if message_id in self._loading_thumbs:
+            self._loading_thumbs.remove(message_id)
+            self._thumb_timer.start(0)
         row = self._row_by_key.get((int(chat_id), int(message_id)))
         if row is None:
             return
@@ -1208,15 +1483,17 @@ class MainWindow(QMainWindow):
         pixmap = QPixmap()
         if data and pixmap.loadFromData(data):
             preview.setPixmap(
-                pixmap.scaled(132, 76, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                pixmap.scaled(104, 62, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             )
-            preview.setText("")
+            self._missing_thumbs.pop(message_id, None)
             preview.setProperty("thumbnailData", bytes(data))
             preview.setToolTip("双击查看大图")
             preview.setStyleSheet("background: #111827; border-radius: 6px;")
         else:
-            preview.setText("无预览")
-            preview.setToolTip(error or "Telegram 未提供缩略图")
+            if message_id in self._missing_thumbs:
+                self._missing_thumbs[message_id] = dict(self._missing_thumbs[message_id], skip_thumb_cache=True)
+            preview.setText("加载失败" if error and error != "Telegram 未提供缩略图" else "无预览")
+            preview.setToolTip((error or "预览不可用") + "，双击重试")
             preview.setStyleSheet(
                 "color: #8a8f98; background: #eef2f5; border-radius: 6px;"
             )
@@ -1229,7 +1506,12 @@ class MainWindow(QMainWindow):
             return
         data = preview.property("thumbnailData")
         if not data:
-            self.show_notice("这个视频没有可用的 Telegram 缩略图。", "warning")
+            if self._telegram_ready and preview.text() in ("加载失败", "无预览"):
+                video = self.table.item(row, 0).data(Qt.UserRole)
+                self._missing_thumbs[int(video["message_id"])] = dict(video, skip_thumb_cache=True)
+                self._thumb_timer.start(0)
+            else:
+                self.show_notice("这个视频没有可用的 Telegram 缩略图。", "warning")
             return
         pixmap = QPixmap()
         if not pixmap.loadFromData(data):
@@ -1247,6 +1529,8 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def filter_videos(self, *_: object) -> None:
+        self.date_menu.setText("日期已筛选" if self.date_filter.isChecked() else "日期范围")
+        self.action_timer.start(0)
         needle = self.video_search.text().casefold().strip()
         use_date = self.date_filter.isChecked()
         from_date = self.date_from.date()
@@ -1259,6 +1543,7 @@ class MainWindow(QMainWindow):
             visible = needle in data["name"].casefold()
             if use_date:
                 visible = visible and from_date <= qdate <= to_date
+            visible = visible and self._matches_status(row)
             self.table.setRowHidden(row, not visible)
             visible_count += int(visible)
         total = self.table.rowCount()
@@ -1276,6 +1561,8 @@ class MainWindow(QMainWindow):
             or chat_id != self.current_chat["chat_id"]
         ):
             return
+        self.date_menu.setText("日期已筛选" if self.date_filter.isChecked() else "日期范围")
+        self.action_timer.start(0)
         needle = self.video_search.text().strip()
         visible_count = sum(
             not self.table.isRowHidden(row) for row in range(self.table.rowCount())
@@ -1365,7 +1652,7 @@ class MainWindow(QMainWindow):
             return
         self.compression_worker.submit("enqueue_compressions", items, self.config.compression_profile)
         self.show_notice(f"已将 {len(items)} 个历史已下载视频加入压缩队列。", "success")
-        self.show_download_manager()
+        self.navigate(2)
 
     def upload_all_downloaded(self) -> None:
         queued = 0
@@ -1384,11 +1671,12 @@ class MainWindow(QMainWindow):
     def refresh_all_downloaded_status(self) -> None:
         self.refresh_downloaded_names()
         visible = 0
+        downloads, _, compressed = self.storage.transfer_snapshot()
         for row in range(self.table.rowCount()):
             video = self.table.item(row, 0).data(Qt.UserRole)
             key = (int(video["chat_id"]), int(video["message_id"]))
-            self.table.item(row, 7).setText(self._download_label(key))
-            if self.storage.get_download(*key): visible += 1
+            self.table.item(row, 7).setText(self._download_label(downloads.get(key), compressed.get(key)))
+            if key in downloads: visible += 1
         self.show_notice(f"已刷新本地下载状态，当前页面匹配到 {visible} 条下载记录。", "success")
 
     def set_visible_checks(self, state: Qt.CheckState) -> None:
@@ -1499,7 +1787,6 @@ class MainWindow(QMainWindow):
     def toggle_pause(self) -> None:
         self.queue_paused = not self.queue_paused
         self.worker.submit("set_paused", self.queue_paused)
-        self.pause_button.setText("恢复队列" if self.queue_paused else "暂停队列")
         self.tray_pause_action.setText("恢复自动下载" if self.queue_paused else "暂停自动下载")
         self.download_manager.set_paused(self.queue_paused)
 
@@ -1575,7 +1862,7 @@ class MainWindow(QMainWindow):
             self.show_notice("所选视频尚未下载，或本地文件已经被删除。", "warning")
             return
         self.compression_worker.submit("enqueue_compressions", items, self.config.compression_profile)
-        self.show_download_manager()
+        self.navigate(2)
 
     def save_compression_settings(self) -> None:
         self.config.auto_compress = self.auto_compress_checkbox.isChecked()
@@ -1586,7 +1873,7 @@ class MainWindow(QMainWindow):
         paused = getattr(self, "compression_paused", False)
         self.compression_paused = not paused
         self.compression_worker.submit("set_paused", self.compression_paused)
-        self.download_manager.compression_pause_button.setText("恢复压缩" if self.compression_paused else "暂停压缩")
+        self.compression_manager.compression_pause_button.setText("恢复压缩" if self.compression_paused else "暂停压缩")
 
     def update_compression_state(self, chat_id: int, message_id: int, state: str, detail: str) -> None:
         key = (int(chat_id), int(message_id))
@@ -1603,7 +1890,7 @@ class MainWindow(QMainWindow):
             self.table.item(row, 7).setText(labels.get(state, state))
             self.table.item(row, 7).setToolTip(detail)
         manager_state = {"completed": "completed_compression", "failed": "compression_failed"}.get(state, "compression_queued" if state == "queued" else state)
-        self.download_manager.update_state(chat_id, message_id, manager_state, detail)
+        self.compression_manager.update_state(chat_id, message_id, manager_state, detail)
         if state == "failed":
             self.show_notice(f"视频压缩失败：{detail}", "error", 12000)
         elif state == "completed":
@@ -1615,26 +1902,17 @@ class MainWindow(QMainWindow):
             self.worker.submit("enqueue_downloads", [item], job["directory"], True)
 
     def show_download_manager(self) -> None:
-        self.download_manager.show()
-        self.download_manager.raise_()
-        self.download_manager.activateWindow()
+        self.navigate(1)
 
     def show_upload_manager(self) -> None:
-        self.upload_manager.show()
-        self.upload_manager.raise_()
-        self.upload_manager.activateWindow()
+        self.navigate(3)
 
     def show_cloud_settings(self) -> None:
         self.upload_worker.submit("refresh_cloud_state")
-        self.cloud_settings.show()
-        self.cloud_settings.raise_()
-        self.cloud_settings.activateWindow()
+        self.pages.setCurrentIndex(6)
 
     def show_cloud_library(self) -> None:
-        self.cloud_library.set_inventory(self._cloud_files, self._cloud_verified)
-        self.cloud_library.show()
-        self.cloud_library.raise_()
-        self.cloud_library.activateWindow()
+        self.navigate(4)
 
     def save_cloud_settings(self) -> None:
         self.config.save(self.paths.config_file)
@@ -1670,14 +1948,11 @@ class MainWindow(QMainWindow):
             self.table.item(row, 8).setText(labels.get(state, state))
             self.table.item(row, 8).setToolTip(detail)
         self.upload_manager.update_state(chat_id, message_id, state, detail)
-        if state == "completed" and self.cloud_library.isVisible():
-            self.cloud_library.refresh()
 
-    def _upload_label(self, key: tuple[int, int]) -> str:
-        record = self.storage.get_upload(*key)
-        video = self.library.video(*key)
-        if video:
-            kind, _ = self._cloud_match(video)
+
+    def _upload_label(self, video: dict, record: dict | None) -> str:
+        if not record or record["status"] not in ("queued", "processing", "uploading"):
+            kind, _ = classify_cloud_video(video, record, self._cloud_index, verified=self._cloud_verified)
             if kind == "confirmed":
                 return "云端已确认"
             if kind == "suspected":
@@ -1700,7 +1975,7 @@ class MainWindow(QMainWindow):
     def _cloud_match(self, video: dict) -> tuple[str, str]:
         key = (int(video["chat_id"]), int(video["message_id"]))
         return classify_cloud_video(
-            video, self.storage.get_upload(*key), self._cloud_files,
+            video, self.storage.get_upload(*key), self._cloud_index,
             verified=self._cloud_verified,
         )
 
@@ -1710,9 +1985,14 @@ class MainWindow(QMainWindow):
             self.show_notice(f"云端核对失败：{error}。历史清单仍可查看。", "warning")
         else:
             self._cloud_files = files
+            self._cloud_index = CloudIndex(files)
             self._cloud_verified = True
-        for key, row in self._row_by_key.items():
-            self.table.item(row, 8).setText(self._upload_label(key))
+        if self._row_by_key:
+            chat_id = next(iter(self._row_by_key))[0]
+            _, uploads, _ = self.storage.transfer_snapshot(chat_id)
+            for key, row in self._row_by_key.items():
+                video = self.table.item(row, 0).data(Qt.UserRole)
+                self.table.item(row, 8).setText(self._upload_label(video, uploads.get(key)))
         self.cloud_library.set_inventory(self._cloud_files, self._cloud_verified)
 
     def set_cloud_review(self, items: list[dict]) -> None:
@@ -1782,13 +2062,11 @@ class MainWindow(QMainWindow):
             f"已核验改名 {success} 项，失败 {len(failed)} 项。" + (f"\n{detail}" if detail else ""),
         )
 
-    def _download_label(self, key: tuple[int, int]) -> str:
-        record = self.storage.get_download(*key)
+    def _download_label(self, record, compression) -> str:
         if not record or record["status"] != "completed":
             return "未下载"
         if not Path(record["file_path"]).is_file():
             return "本地已删除"
-        compression = self.storage.get_compression(*key)
         if compression and compression["status"] == "completed":
             return "本地存在 / 已压缩"
         return "本地存在"
@@ -1848,7 +2126,7 @@ class MainWindow(QMainWindow):
             item.setFont(font)
         name_item = self.table.item(row, 2)
         name_item.setToolTip(
-            "当前保存目录中存在同名视频文件" if exists else ""
+            "当前保存目录中存在同名视频文件" if exists else data["name"]
         )
         status_item = self.table.item(row, 7)
         if exists and status_item.text() == "未下载":

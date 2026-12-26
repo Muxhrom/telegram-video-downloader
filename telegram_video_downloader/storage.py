@@ -361,6 +361,23 @@ class Storage:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def transfer_snapshot(self, chat_id: int | None = None):
+        """Read transfer metadata in three queries instead of per video."""
+        where = "" if chat_id is None else " WHERE chat_id=?"
+        args = () if chat_id is None else (chat_id,)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            def keyed(query):
+                return {
+                    (row["chat_id"], row["message_id"]): dict(row)
+                    for row in db.execute(query + where, args)
+                }
+
+            downloads = keyed("SELECT chat_id, message_id, status, file_path FROM downloads")
+            uploads = keyed("SELECT chat_id, message_id, status, remote_path, remote_size, chat_title FROM uploads")
+            compressed = keyed("SELECT chat_id, message_id, status FROM compression_records")
+            return downloads, uploads, compressed
+
     def upload_statuses(self, chat_id: int, message_ids: list[int]) -> dict[int, dict]:
         if not message_ids:
             return {}

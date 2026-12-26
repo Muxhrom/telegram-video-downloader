@@ -1,4 +1,5 @@
 PySide6==6.9.2
+QtAwesome==1.4.0
 Telethon==1.40.0
 cryptg==0.6.0
 python-socks[asyncio]==2.7.2

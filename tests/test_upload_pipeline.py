@@ -339,3 +339,27 @@ def test_ffmpeg_metadata_standardization_without_reencoding(tmp_path: Path) -> N
     assert metadata["streams"][0]["codec_name"] == "h264"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original_hash
     assert hashlib.sha256(output.read_bytes()).hexdigest() != original_hash
+
+
+def test_verify_does_not_overwrite_active_or_changed_uploads(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path)
+    paths.ensure()
+    worker = UploadWorker(paths, AppConfig())
+    monkeypatch.setattr(worker.openlist, "running", lambda: True)
+    monkeypatch.setattr(worker.openlist, "password", lambda: "test")
+    for mid, state in enumerate(("queued", "processing", "uploading", "completed", "completed"), 1):
+        worker.storage.save_upload_job(1, mid, "test", "sample.mp4", 5)
+        worker.storage.update_upload(1, mid, state, remote_path=f"/test/{mid}")
+    calls = []
+
+    async def missing(client, parts):
+        calls.append(parts[-1])
+        if parts[-1] == "4":
+            worker.storage.update_upload(1, 4, "uploading")
+        return None
+
+    monkeypatch.setattr(worker, "_propfind", missing)
+    asyncio.run(worker.verify_uploads([(1, mid) for mid in range(1, 6)]))
+    assert calls == ["4", "5"]
+    assert worker.storage.get_upload(1, 4)["status"] == "uploading"
+    assert worker.storage.get_upload(1, 5)["status"] == "remote_missing"
