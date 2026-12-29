@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -15,7 +16,7 @@ class AppConfig:
     max_concurrent_downloads: int = 2
     cloud_enabled: bool = False
     cloud_auto_upload: bool = True
-    openlist_port: int = 5244
+    openlist_port: int = 15444 if sys.platform.startswith("linux") else 5244
     openlist_mount: str = "aliyun-drive"
     cloud_root: str = "Telegram视频下载器"
     ffmpeg_path: str = ""

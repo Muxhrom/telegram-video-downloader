@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -366,7 +367,7 @@ class UploadWorker(QObject):
             raise RuntimeError("源文件不存在；本地记录已保留，可重新下载后重试。")
         ffmpeg = self.ffmpeg_path()
         if not ffmpeg:
-            raise RuntimeError("未找到 FFmpeg，请在云盘设置中选择 ffmpeg.exe。")
+            raise RuntimeError("未找到 FFmpeg，请在云盘设置中选择 FFmpeg 可执行文件。")
         free = shutil.disk_usage(self.paths.upload_staging_dir).free
         if free < source.stat().st_size + 512 * 1024 * 1024:
             raise RuntimeError("临时目录剩余空间不足，无法进行无损重封装。")
@@ -531,10 +532,10 @@ class UploadWorker(QObject):
             )
 
         try:
-            async with httpx.AsyncClient(
+            async with httpx.AsyncClient(event_hooks={"request": [self.openlist.guard_request]},
                 auth=("admin", password),
                 timeout=timeout,
-                follow_redirects=True,
+                follow_redirects=not sys.platform.startswith("linux"),
                 trust_env=False,
             ) as client:
                 await self._ensure_directories(client, parts[:-1])
@@ -621,6 +622,18 @@ class UploadWorker(QObject):
         self.status.emit("OpenList 安装完成。")
 
     async def install_ffmpeg(self) -> None:
+        if sys.platform.startswith("linux"):
+            located = shutil.which("ffmpeg")
+            probe = shutil.which("ffprobe")
+            if not located or not probe:
+                raise RuntimeError("Linux 未发现 ffmpeg/ffprobe。请先通过发行版软件源安装 FFmpeg（Fedora: DNF；Ubuntu: APT），然后在此处选择或检测。程序不会自动安装系统软件。")
+            self.config.ffmpeg_path = located
+            self.config.save(self.paths.config_file)
+            state = self.openlist.state()
+            state["ffmpeg_path"] = located
+            self.cloud_state.emit(state)
+            self.status.emit("已检测到系统 FFmpeg 和 FFprobe。")
+            return
         self.status.emit("正在下载并校验 FFmpeg 8.1.2 Essentials…")
         target_dir = self.paths.tools_dir / "ffmpeg"
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -772,7 +785,7 @@ class UploadWorker(QObject):
             sanitize_component(self.config.cloud_root),
         ]
         files: list[dict] = []
-        async with httpx.AsyncClient(
+        async with httpx.AsyncClient(event_hooks={"request": [self.openlist.guard_request]},
             auth=("admin", self.openlist.password()), timeout=30, trust_env=False
         ) as client:
             if await self._propfind(client, root[:1]) is None:
@@ -925,7 +938,7 @@ class UploadWorker(QObject):
         try:
             if not self.openlist.running():
                 raise RuntimeError("OpenList 未运行。")
-            async with httpx.AsyncClient(
+            async with httpx.AsyncClient(event_hooks={"request": [self.openlist.guard_request]},
                 auth=("admin", self.openlist.password()), timeout=30, trust_env=False,
             ) as client:
                 await self._ensure_directories(client, root)
@@ -970,7 +983,7 @@ class UploadWorker(QObject):
             raise RuntimeError("云端清单尚未核实。")
         results: list[dict] = []
         by_path = {f["remote_path"]: f for f in self._fresh_cloud_files}
-        async with httpx.AsyncClient(
+        async with httpx.AsyncClient(event_hooks={"request": [self.openlist.guard_request]},
             auth=("admin", self.openlist.password()), timeout=60, trust_env=False,
         ) as client:
             for item in items:
@@ -1014,7 +1027,7 @@ class UploadWorker(QObject):
         if not self.openlist.running():
             raise RuntimeError("OpenList 未运行。")
         parts = [self.config.openlist_mount.strip("/")]
-        async with httpx.AsyncClient(
+        async with httpx.AsyncClient(event_hooks={"request": [self.openlist.guard_request]},
             auth=("admin", self.openlist.password()), timeout=20, trust_env=False
         ) as client:
             info = await self._propfind(client, parts)
@@ -1033,7 +1046,7 @@ class UploadWorker(QObject):
     async def verify_uploads(self, keys: list[tuple[int, int]]) -> None:
         if not self.openlist.running():
             raise RuntimeError("OpenList 未运行，无法刷新云端状态。")
-        async with httpx.AsyncClient(
+        async with httpx.AsyncClient(event_hooks={"request": [self.openlist.guard_request]},
             auth=("admin", self.openlist.password()),
             timeout=20,
             trust_env=False,

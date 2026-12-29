@@ -146,8 +146,9 @@ def test_openlist_process_does_not_inherit_proxy_environment(
     paths = make_paths(tmp_path)
     paths.ensure()
     paths.openlist_dir.mkdir(parents=True, exist_ok=True)
-    (paths.openlist_dir / "openlist.exe").write_bytes(b"placeholder")
     manager = OpenListManager(paths, AppConfig())
+    manager.executable.write_bytes(b"placeholder")
+    manager.executable.chmod(0o700)
     captured: dict = {}
 
     class FakeProcess:
@@ -166,8 +167,9 @@ def test_openlist_process_does_not_inherit_proxy_environment(
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(manager, "choose_port", lambda: 5244)
-    monkeypatch.setattr(manager, "running", lambda: False)
+    monkeypatch.setattr(manager, "running", lambda: manager.process is not None)
     monkeypatch.setattr(manager, "_tcp_ready", lambda port: True)
+    monkeypatch.setattr(manager, "port_available", lambda port: True)
     monkeypatch.setattr(manager, "password", lambda: "test-password")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
@@ -208,10 +210,11 @@ def test_openlist_password_is_updated_without_inheriting_proxy(
     paths = make_paths(tmp_path)
     paths.ensure()
     paths.openlist_dir.mkdir(parents=True, exist_ok=True)
-    (paths.openlist_dir / "openlist.exe").write_bytes(b"placeholder")
     (paths.openlist_dir / "data").mkdir(parents=True, exist_ok=True)
     (paths.openlist_dir / "data" / "data.db").write_bytes(b"placeholder")
     manager = OpenListManager(paths, AppConfig())
+    manager.executable.write_bytes(b"placeholder")
+    manager.executable.chmod(0o700)
     captured: dict = {}
     saved: list[str] = []
 

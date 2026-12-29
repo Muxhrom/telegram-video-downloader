@@ -123,3 +123,41 @@ def test_compression_keeps_original_when_result_is_not_smaller(tmp_path: Path, m
     assert source.read_bytes() == b"x" * 40
     record = storage.get_compression(-100, 3)
     assert record and record["status"] == "not_smaller"
+
+def test_compression_refuses_distinct_existing_target(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path)
+    paths.ensure()
+    source = tmp_path/"video.webm"
+    target = tmp_path/"video.mkv"
+    source.write_bytes(b"x"*100)
+    target.write_bytes(b"unrelated")
+    ffmpeg = tmp_path/"ffmpeg.exe"; ffmpeg.write_bytes(b"fake")
+    (tmp_path/"ffprobe.exe").write_bytes(b"fake")
+    worker = CompressionWorker(paths, AppConfig(ffmpeg_path=str(ffmpeg)))
+    worker._probe = lambda probe, path: asyncio.sleep(0,result=(1.0, True))
+    with pytest.raises(RuntimeError, match="目标已存在"):
+        asyncio.run(worker._compress_one({"chat_id":1,"message_id":1,"file_path":str(source),"profile":"balanced"}))
+    assert source.read_bytes()==b"x"*100
+    assert target.read_bytes()==b"unrelated"
+
+
+def test_compression_refuses_changed_original_and_cleans_own_stage(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path)
+    paths.ensure()
+    source = tmp_path/"video.mp4"
+    source.write_bytes(b"x"*100)
+    ffmpeg = tmp_path/"ffmpeg.exe"; ffmpeg.write_bytes(b"fake")
+    (tmp_path/"ffprobe.exe").write_bytes(b"fake")
+    worker = CompressionWorker(paths, AppConfig(ffmpeg_path=str(ffmpeg)))
+    storage = Storage(paths.database_file)
+    storage.save_compression_job(1, 1, str(source), 100, "balanced")
+    worker._probe = lambda probe, path: asyncio.sleep(0,result=(1.0, True))
+    async def fake_exec(*args, **kwargs):
+        source.write_bytes(b"somebody modified the original")
+        Path(args[-1]).write_bytes(b"compressed")
+        return FakeProcess(b"compressed")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(RuntimeError, match="源视频已被修改"):
+        asyncio.run(worker._compress_one({"chat_id":1,"message_id":1,"file_path":str(source),"profile":"balanced"}))
+    assert source.read_bytes()==b"somebody modified the original"
+    assert not list(tmp_path.glob(".tvd-compression-*"))

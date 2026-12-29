@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -302,6 +303,7 @@ class UploadManagerDialog(QDialog):
 
 class CloudSettingsDialog(QDialog):
     install_requested = Signal()
+    admin_requested = Signal()
     start_requested = Signal()
     stop_requested = Signal()
     test_requested = Signal()
@@ -343,8 +345,8 @@ class CloudSettingsDialog(QDialog):
         self.auto_upload = QCheckBox("下载完成后自动规范元数据并上传")
         self.auto_upload.setChecked(config.cloud_auto_upload)
         self.ffmpeg = QLineEdit(config.ffmpeg_path)
-        self.ffmpeg_button = QPushButton("选择 ffmpeg.exe")
-        self.ffmpeg_install_button = QPushButton("自动安装 FFmpeg")
+        self.ffmpeg_button = QPushButton("选择 FFmpeg" if sys.platform.startswith("linux") else "选择 ffmpeg.exe")
+        self.ffmpeg_install_button = QPushButton("检测系统 FFmpeg" if sys.platform.startswith("linux") else "自动安装 FFmpeg")
         ffmpeg_row = QHBoxLayout()
         ffmpeg_row.addWidget(self.ffmpeg, 1)
         ffmpeg_row.addWidget(self.ffmpeg_button)
@@ -395,9 +397,7 @@ class CloudSettingsDialog(QDialog):
         self.stop_button.clicked.connect(self.stop_requested.emit)
         self.test_button.clicked.connect(self.test_requested.emit)
         self.supplement_button.clicked.connect(self.supplement_requested.emit)
-        self.admin_button.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(self.address.text()))
-        )
+        self.admin_button.clicked.connect(self.admin_requested.emit)
         self.copy_button.clicked.connect(self._copy_password)
         self.show_password.toggled.connect(
             lambda checked: self.password.setEchoMode(
@@ -411,7 +411,8 @@ class CloudSettingsDialog(QDialog):
 
     def _choose_ffmpeg(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
-            self, "选择 ffmpeg.exe", self.ffmpeg.text(), "ffmpeg.exe (ffmpeg.exe)"
+            self, "选择 FFmpeg 可执行文件", self.ffmpeg.text(),
+            "所有文件 (*)" if sys.platform.startswith("linux") else "ffmpeg.exe (ffmpeg.exe)"
         )
         if selected:
             self.ffmpeg.setText(selected)

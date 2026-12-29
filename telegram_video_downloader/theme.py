@@ -3,6 +3,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (QStyledItemDelegate, QPushButton, QMenu, QWidgetAction,
                                QVBoxLayout, QWidget, QLabel, QStyle)
 import qtawesome as qta
+import sys
 
 APP_STYLE = """
 QWidget { color:#202939; font:14px "Microsoft YaHei UI"; }
@@ -46,6 +47,10 @@ QMenu::item:selected {background:#e9f2ff;}
 QMenu::item:disabled {color:#a5adbc;}
 QToolTip {background:#202c42;color:white;padding:5px;}
 """
+
+
+if sys.platform.startswith("linux"):
+    APP_STYLE = APP_STYLE.replace('font:14px "Microsoft YaHei UI";', "font-size: 14px;")
 
 
 def icon(name, color="#445064"):

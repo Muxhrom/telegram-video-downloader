@@ -1,6 +1,9 @@
 # Telegram 视频下载器
 
-Windows 桌面程序：使用 Telegram 用户账号浏览群聊、超级群组和频道中的历史视频，批量下载并管理队列；可选使用 FFmpeg 无损重封装元数据，再通过本地 OpenList 直连上传到阿里云盘。
+Windows / Linux x86_64 桌面程序：使用 Telegram 用户账号浏览群聊、超级群组和频道中的历史视频，批量下载并管理队列；可选使用 FFmpeg 无损重封装元数据，再通过本地 OpenList 直连上传到阿里云盘。
+
+
+Linux 原生预发布说明、依赖和使用方式：[docs/LINUX.md](docs/LINUX.md)。
 
 ## 功能
 

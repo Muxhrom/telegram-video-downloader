@@ -41,3 +41,8 @@ outputs/
 *.pfx
 .idea/
 .vscode/
+
+# Linux build and private compression staging
+compression_staging/
+.tvd-compression-*
+*.tar.gz

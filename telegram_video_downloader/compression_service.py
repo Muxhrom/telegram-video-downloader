@@ -5,6 +5,9 @@ import concurrent.futures
 import contextlib
 import json
 import logging
+import os
+import sys
+import tempfile
 import shutil
 import subprocess
 import threading
@@ -260,11 +263,14 @@ class CompressionWorker(QObject):
             raise RuntimeError("源文件不存在；本地记录已保留，可重新下载后重试。")
         ffmpeg = self.ffmpeg_path()
         if not ffmpeg:
-            raise RuntimeError("未找到 FFmpeg，请在云盘设置中选择 ffmpeg.exe。")
+            raise RuntimeError("未找到 FFmpeg，请在云盘设置中选择 FFmpeg 可执行文件。")
         ffprobe = self.ffprobe_path(ffmpeg)
         if not ffprobe:
-            raise RuntimeError("未找到 ffprobe.exe，无法安全校验压缩结果。")
-        original_size = source.stat().st_size
+            raise RuntimeError("未找到 FFprobe，无法安全校验压缩结果。")
+        original_stat = source.stat()
+        if source.is_symlink():
+            raise RuntimeError("不压缩符号链接中的原始视频。")
+        original_size = original_stat.st_size
         duration, has_video = await self._probe(ffprobe, source)
         if not has_video or duration <= 0:
             raise RuntimeError("源文件没有可校验的视频流。")
@@ -275,61 +281,85 @@ class CompressionWorker(QObject):
         if output_ext in {".webm", ".avi", ".flv", ".ts"}:
             output_ext = ".mkv"
         final_path = source if output_ext == source.suffix.casefold() else source.with_suffix(output_ext)
-        temp = self.paths.compression_staging_dir / f"{key[0]}_{key[1]}.part{output_ext}"
-        temp.parent.mkdir(parents=True, exist_ok=True)
-        temp.unlink(missing_ok=True)
-        self.storage.update_compression(*key, "compressing", temp_path=str(temp), snapshot_path=str(snapshot or ""))
-        args = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-map_chapters", "0", "-c:v", "libx265", "-preset", "medium", "-crf", str(PROFILES[job["profile"]]["crf"]), "-c:a", "copy", "-c:s", "copy", "-progress", "pipe:1", "-nostats"]
-        if output_ext in {".mp4", ".mov", ".m4v"}:
-            args.extend(["-tag:v", "hvc1", "-movflags", "+faststart"])
-        args.append(str(temp))
-        process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        last_emit = 0.0
-        async for raw_line in process.stdout:
-            if key in self._cancelled:
-                process.terminate()
-                raise asyncio.CancelledError()
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if line.startswith("out_time_ms="):
-                try:
-                    current_seconds = int(line.split("=", 1)[1]) / 1_000_000
-                    percent = min(99, max(0, int(current_seconds * 100 / duration)))
-                    now = time.monotonic()
-                    if now - last_emit >= 0.25 or percent >= 99:
-                        self.compression_progress.emit(*key, percent)
-                        self.compression_metrics.emit(*key, {"phase": "compression", "progress": percent, "speed": 0.0, "eta": 0.0})
-                        last_emit = now
-                except ValueError:
-                    pass
-        stderr = await process.stderr.read()
-        await process.wait()
-        if process.returncode != 0 or not temp.is_file():
-            raise RuntimeError(f"FFmpeg 压缩失败：{stderr.decode('utf-8', errors='replace')[-500:]}")
-        compressed_duration, compressed_has_video = await self._probe(ffprobe, temp)
-        if not compressed_has_video or abs(compressed_duration - duration) > max(2.0, duration * 0.05):
-            raise RuntimeError("压缩结果的视频流或时长校验失败。")
-        compressed_size = temp.stat().st_size
-        if compressed_size >= original_size:
-            temp.unlink(missing_ok=True)
-            self.storage.update_compression(*key, "not_smaller", "压缩结果未变小，已保留原文件")
-            self.compression_state.emit(*key, "not_smaller", "压缩结果未变小，已保留原文件")
+        if final_path != source and (final_path.exists() or final_path.is_symlink()):
+            raise RuntimeError("压缩目标已存在，保留原文件及已有目标；请先选择不同文件名。")
+        # The source may live on a different disk (e.g. a Windows D: mount).
+        # A private staging file beside it allows a same-filesystem atomic commit.
+        fd, name = tempfile.mkstemp(prefix=".tvd-compression-", suffix=f".part{output_ext}", dir=source.parent)
+        os.close(fd)
+        temp = Path(name)
+        try:
+            self.storage.update_compression(*key, "compressing", temp_path=str(temp), snapshot_path=str(snapshot or ""))
+            args = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0", "-map_chapters", "0", "-c:v", "libx265", "-preset", "medium", "-crf", str(PROFILES[job["profile"]]["crf"]), "-c:a", "copy", "-c:s", "copy", "-progress", "pipe:1", "-nostats"]
+            if output_ext in {".mp4", ".mov", ".m4v"}:
+                args.extend(["-tag:v", "hvc1", "-movflags", "+faststart"])
+            args.append(str(temp))
+            process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            last_emit = 0.0
+            async for raw_line in process.stdout:
+                if key in self._cancelled:
+                    process.terminate()
+                    await process.wait()
+                    raise asyncio.CancelledError()
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("out_time_ms="):
+                    try:
+                        current_seconds = int(line.split("=", 1)[1]) / 1_000_000
+                        percent = min(99, max(0, int(current_seconds * 100 / duration)))
+                        now = time.monotonic()
+                        if now - last_emit >= 0.25 or percent >= 99:
+                            self.compression_progress.emit(*key, percent)
+                            self.compression_metrics.emit(*key, {"phase": "compression", "progress": percent, "speed": 0.0, "eta": 0.0})
+                            last_emit = now
+                    except ValueError:
+                        pass
+            stderr = await process.stderr.read()
+            await process.wait()
+            if process.returncode != 0 or not temp.is_file():
+                raise RuntimeError(f"FFmpeg 压缩失败：{stderr.decode('utf-8', errors='replace')[-500:]}")
+            compressed_duration, compressed_has_video = await self._probe(ffprobe, temp)
+            if not compressed_has_video or abs(compressed_duration - duration) > max(2.0, duration * 0.05):
+                raise RuntimeError("压缩结果的视频流或时长校验失败。")
+            compressed_size = temp.stat().st_size
+            if compressed_size >= original_size:
+                temp.unlink(missing_ok=True)
+                self.storage.update_compression(*key, "not_smaller", "压缩结果未变小，已保留原文件")
+                self.compression_state.emit(*key, "not_smaller", "压缩结果未变小，已保留原文件")
+                if snapshot:
+                    asyncio.create_task(self._cleanup_snapshot_after_upload(key, snapshot))
+                return
+            current_stat = source.stat()
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if source.is_symlink() or identity(current_stat) != identity(original_stat):
+                raise RuntimeError("源视频已被修改，已拒绝覆盖。")
+            with temp.open("rb") as stream:
+                os.fsync(stream.fileno())
+            if final_path == source:
+                temp.replace(final_path)
+            else:
+                # Atomic no-clobber; if unavailable on this filesystem, abort safely.
+                if sys.platform == "win32":
+                    temp.rename(final_path)
+                else:
+                    os.link(temp, final_path)
+                    temp.unlink()
+                # Keep the original if it changed during the operation rather than
+                # deleting somebody else's file.
+                if source.is_symlink() or identity(source.stat()) != identity(original_stat):
+                    raise RuntimeError("源视频在提交时已变化；保留源视频和压缩结果。")
+                source.unlink()
+            self.storage.update_download_file(*key, str(final_path), compressed_size)
+            saved = original_size - compressed_size
+            percent = saved * 100 / original_size if original_size else 0.0
+            self.storage.update_compression(*key, "completed", f"压缩完成，节省 {percent:.1f}%", str(final_path), compressed_size, saved, percent, "", str(snapshot or ""))
+            self.compression_progress.emit(*key, 100)
+            self.compression_metrics.emit(*key, {"phase": "compression", "progress": 100, "current": compressed_size, "total": original_size, "speed": 0.0, "eta": 0.0, "saved": saved, "saved_percent": percent})
+            self.compression_state.emit(*key, "completed", str(final_path))
             if snapshot:
                 asyncio.create_task(self._cleanup_snapshot_after_upload(key, snapshot))
-            return
-        if final_path != source and final_path.exists():
-            final_path.unlink()
-        temp.replace(final_path)
-        if source != final_path and source.exists():
-            source.unlink()
-        self.storage.update_download_file(*key, str(final_path), compressed_size)
-        saved = original_size - compressed_size
-        percent = saved * 100 / original_size if original_size else 0.0
-        self.storage.update_compression(*key, "completed", f"压缩完成，节省 {percent:.1f}%", str(final_path), compressed_size, saved, percent, "", str(snapshot or ""))
-        self.compression_progress.emit(*key, 100)
-        self.compression_metrics.emit(*key, {"phase": "compression", "progress": 100, "current": compressed_size, "total": original_size, "speed": 0.0, "eta": 0.0, "saved": saved, "saved_percent": percent})
-        self.compression_state.emit(*key, "completed", str(final_path))
-        if snapshot:
-            asyncio.create_task(self._cleanup_snapshot_after_upload(key, snapshot))
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink(missing_ok=True)
 
     async def _cleanup_snapshot_after_upload(self, key: tuple[int, int], snapshot: Path) -> None:
         for _ in range(720):

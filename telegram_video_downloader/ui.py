@@ -45,7 +45,7 @@ from .config import AppConfig
 from .cloud_catalog import CloudIndex, classify_cloud_video
 from .cloud_ui import CloudLibraryDialog
 from .compression_service import PROFILES, CompressionWorker
-from .credentials import delete_api_hash, load_api_hash
+from .credentials import credential_error, delete_api_hash, load_api_hash
 from .library import LibraryStore
 from .naming import sanitize_component
 from .paths import AppPaths
@@ -1010,7 +1010,8 @@ class MainWindow(QMainWindow):
         self.tray.activated.connect(
             lambda reason: self.show_from_tray() if reason == QSystemTrayIcon.DoubleClick else None
         )
-        self.tray.show()
+        if not sys.platform.startswith("linux") or QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
 
     def _connect_worker(self) -> None:
         self.worker.status.connect(self.show_notice)
@@ -1035,7 +1036,15 @@ class MainWindow(QMainWindow):
         self.compression_worker.compression_progress.connect(self.compression_manager.update_progress)
         self.compression_worker.compression_metrics.connect(self.compression_manager.update_metrics)
 
+    def _open_cloud_admin(self) -> None:
+        manager = self.upload_worker.openlist
+        if sys.platform.startswith("linux") and not manager.running():
+            self.show_error("请先启动本程序独立的 OpenList。")
+            return
+        QDesktopServices.openUrl(QUrl(manager.base_url))
+
     def _connect_upload_ui(self) -> None:
+        self.cloud_settings.admin_requested.connect(self._open_cloud_admin)
         self.upload_manager.cancel_requested.connect(
             lambda keys: self.upload_worker.submit("cancel_uploads", keys)
         )
@@ -1096,13 +1105,19 @@ class MainWindow(QMainWindow):
 
     def _auto_connect(self) -> None:
         api_hash = load_api_hash()
+        if sys.platform.startswith("linux") and credential_error():
+            self.show_notice(credential_error(), "warning", 0)
         if self.config.api_id and self.config.phone and api_hash:
             self.worker.submit(
                 "connect_account", self.config.api_id, api_hash, self.config.phone
             )
 
     def show_login(self) -> None:
-        dialog = LoginDialog(self.config, load_api_hash(), self)
+        stored_hash = load_api_hash()
+        if sys.platform.startswith("linux") and credential_error():
+            self.show_error(credential_error())
+            return
+        dialog = LoginDialog(self.config, stored_hash, self)
         if dialog.exec() != QDialog.Accepted:
             return
         api_id, api_hash, phone = dialog.values()
@@ -2078,6 +2093,9 @@ class MainWindow(QMainWindow):
         self.upload_worker.submit("verify_uploads", keys)
 
     def open_cloud(self) -> None:
+        if sys.platform.startswith("linux") and not self.upload_worker.openlist.running():
+            self.show_error("请先启动本程序独立的 OpenList。")
+            return
         QDesktopServices.openUrl(
             QUrl(
                 f"http://127.0.0.1:{self.config.openlist_port}/"
@@ -2198,6 +2216,9 @@ class MainWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
+        if sys.platform.startswith("linux") and not QSystemTrayIcon.isSystemTrayAvailable():
+            self.quit_application()
+            return
         self.hide()
         self.tray.showMessage(
             "Telegram 视频下载器",
