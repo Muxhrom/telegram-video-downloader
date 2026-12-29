@@ -9,6 +9,7 @@ mkdir -p "$output"
 output="$(realpath "$output")"
 payload="$output/dist/telegram-video-downloader"
 [[ -x "$payload/telegram-video-downloader" ]] || { echo 'Build the Linux onedir distribution with build-linux.sh first.' >&2; exit 2; }
+payload="$(realpath "$payload")"
 version="$("$payload/telegram-video-downloader" --version)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.-]+)?$ ]] || { echo 'Invalid distribution version.' >&2; exit 2; }
 tool="$(printenv TVD_APPIMAGETOOL || true)"
@@ -54,6 +55,7 @@ cp -a --reflink=auto "$payload" "$appdir/usr/lib/telegram-video-downloader"
 for lib in libfontconfig.so.1 libfreetype.so.6 libexpat.so.1 libharfbuzz.so.0; do
     rm -f -- "$appdir/usr/lib/telegram-video-downloader/_internal/$lib"
 done
+[[ -d "$appdir/usr/lib/telegram-video-downloader/_internal" && ! -L "$appdir/usr/lib/telegram-video-downloader" ]] || { echo "AppDir payload must be self-contained." >&2; exit 2; }
 ln -s ../lib/telegram-video-downloader/telegram-video-downloader "$appdir/usr/bin/telegram-video-downloader"
 cp "$root/assets/app-icon.png" "$appdir/telegram-video-downloader.png"
 ln -s telegram-video-downloader.png "$appdir/.DirIcon"
