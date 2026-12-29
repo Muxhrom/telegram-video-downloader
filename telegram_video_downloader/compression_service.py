@@ -332,7 +332,8 @@ class CompressionWorker(QObject):
             identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
             if source.is_symlink() or identity(current_stat) != identity(original_stat):
                 raise RuntimeError("源视频已被修改，已拒绝覆盖。")
-            with temp.open("rb") as stream:
+            # Windows CRT fsync requires a writable handle; r+b never truncates.
+            with temp.open("r+b") as stream:
                 os.fsync(stream.fileno())
             if final_path == source:
                 temp.replace(final_path)
