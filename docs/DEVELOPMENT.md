@@ -4,7 +4,7 @@
 
 ## 1. 环境准备
 
-支持 Windows 10/11 x64 与 Python 3.11–3.13。推荐安装 PowerShell 7 和 Git。
+支持 Windows 10/11 x64、Linux x86_64 与 Python 3.11–3.13。Windows 推荐 PowerShell 7 和 Git；Linux 原生运行、测试与打包见 [Linux 指南](LINUX.md)。
 
 ```powershell
 git clone '<仓库地址>'
@@ -51,7 +51,7 @@ Set-Location -LiteralPath '.\telegram-video-downloader'
 - `telegram_video_downloader/__init__.py` 中的 `__version__`
 - `version_info.txt` 中的文件版本和产品版本
 
-构建后产物位于 `dist\telegram视频下载器.exe`。不要将 `dist`、`work`、`.venv`、EXE 或源码 ZIP 直接提交到 Git；发布二进制时使用 GitHub Release 附件。
+Windows 构建后产物位于 `dist\telegram视频下载器.exe`；Linux 使用 `build-linux.sh` 和 `build-appimage.sh`，发行文件及 SHA256 位于指定的 TVD_BUILD_DIR。不要将 `dist`、`work`、`.venv`、EXE 或源码 ZIP 直接提交到 Git；发布二进制时使用 GitHub Release 附件。
 
 ## 5. 敏感数据规则
 

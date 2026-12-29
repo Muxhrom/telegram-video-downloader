@@ -15,7 +15,7 @@
 - `main.py`：创建数据目录、日志、Qt 应用和主窗口。
 - `paths.py`：集中定义用户数据、下载目录和工具目录。
 - `config.py`：非秘密设置的 JSON 读写。
-- `credentials.py`：通过 Windows keyring 保存 API Hash 和 OpenList 密码。
+- `credentials.py`：通过 Windows keyring 或 Linux Secret Service/KDE Wallet 保存 API Hash 和 OpenList 密码。
 - `storage.py`：SQLite 表结构与下载/上传/自动规则记录。
 - `library.py`：聊天和视频缓存、分页位置、下载任务、云端清单及改名记录。
 - `cloud_catalog.py`：根据可信上传记录、稳定标识或同名线索分级匹配云端文件。

@@ -1,4 +1,4 @@
-# Linux 原生版（1.5.2rc1，预发布）
+# Linux 原生版（1.5.2）
 Windows 继续使用同一源码和原有 EXE 构建脚本；Linux 发布为独立的 x86_64 ELF 程序目录，不依赖 Wine，不修改系统 Python。Linux 提供 PyInstaller onedir tar.gz 与真正的 AppImage Type 2 两种包（同一原生 ELF，不依赖 Wine）。
 
 ## 使用

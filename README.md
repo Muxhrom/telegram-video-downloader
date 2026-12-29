@@ -2,8 +2,7 @@
 
 Windows / Linux x86_64 桌面程序：使用 Telegram 用户账号浏览群聊、超级群组和频道中的历史视频，批量下载并管理队列；可选使用 FFmpeg 无损重封装元数据，再通过本地 OpenList 直连上传到阿里云盘。
 
-
-Linux 原生预发布说明、依赖和使用方式：[docs/LINUX.md](docs/LINUX.md)。
+**正式发行：** Linux x86_64 使用 v1.5.2 AppImage（推荐）或 tar.gz；Windows 继续使用 [v1.5.1 EXE](https://github.com/Muxhrom/telegram-video-downloader/releases/tag/v1.5.1)。Linux 依赖、使用与维护：[docs/LINUX.md](docs/LINUX.md)。
 
 ## 功能
 
@@ -25,7 +24,9 @@ Linux 原生预发布说明、依赖和使用方式：[docs/LINUX.md](docs/LINUX
 
 ## 快速开始
 
-要求：
+Linux 桌面：从 GitHub Release 下载 AppImage，赋予执行权限后直接启动。源码开发和便携目录见 [Linux 指南](docs/LINUX.md)。
+
+Windows 源码运行要求：
 
 - Windows 10/11 x64
 - 64 位 Python 3.11、3.12 或 3.13
@@ -66,7 +67,7 @@ Set-Location -LiteralPath '<项目目录>'
 2. 点击“打开管理页”，使用窗口显示的管理员账号和密码登录。
 3. 在 OpenList 的“存储”页面添加“阿里云盘 Open/OAuth2”，挂载路径填写 `aliyun-drive`。
 4. 返回程序点击“测试挂载”。
-5. 选择现有 `ffmpeg.exe`，或使用程序提供的自动安装功能。
+5. Windows 选择现有 `ffmpeg.exe` 或使用程序提供的安装功能；Linux 使用系统 FFmpeg/FFprobe（需 libx265）。
 
 上传前 FFmpeg 使用 `-c copy` 保留音视频流，只执行容器与元数据标准化。此功能用于文件整理和兼容性，不用于规避云盘审核。OpenList、FFmpeg 下载和云盘上传默认直接联网；仅 Telegram 使用 `127.0.0.1:7890`。
 
@@ -80,9 +81,11 @@ Set-Location -LiteralPath '<项目目录>'
 
 - 设置、数据库、Telegram 会话和日志：`%LOCALAPPDATA%\TelegramVideoDownloader`
 - 默认视频目录：`%USERPROFILE%\Downloads\Telegram Video Downloader`
-- API Hash 与 OpenList 管理员密码：Windows 凭据管理器
+- API Hash 与 OpenList 管理员密码：Windows 凭据管理器；Linux 使用 Secret Service/KDE Wallet
 - 上传临时文件：`%LOCALAPPDATA%\TelegramVideoDownloader\upload_staging`
 - 压缩临时文件：`%LOCALAPPDATA%\TelegramVideoDownloader\compression_staging`
+
+Linux 用户数据遵循 XDG 目录约定，详见 [Linux 指南](docs/LINUX.md#linux-用户数据)。
 
 不要提交或分享 `telegram.session`、`state.sqlite3`、`config.json`、日志、OpenList `data` 目录或下载的视频。更完整的边界说明见 [PRIVACY.md](PRIVACY.md)。
 
