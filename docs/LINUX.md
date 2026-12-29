@@ -1,7 +1,10 @@
 # Linux 原生版（1.5.2rc1，预发布）
-Windows 继续使用同一源码和原有 EXE 构建脚本；Linux 发布为独立的 x86_64 ELF 程序目录，不依赖 Wine，不修改系统 Python。Linux 发行包是 PyInstaller onedir 的 tar.gz，并非 AppImage。
+Windows 继续使用同一源码和原有 EXE 构建脚本；Linux 发布为独立的 x86_64 ELF 程序目录，不依赖 Wine，不修改系统 Python。Linux 提供 PyInstaller onedir tar.gz 与真正的 AppImage Type 2 两种包（同一原生 ELF，不依赖 Wine）。
 
 ## 使用
+**AppImage（推荐桌面用户）**：给 TelegramVideoDownloader-<version>-x86_64.AppImage 执行权限（文件属性或 chmod +x），双击或在终端执行，使用 --version 或 --self-test 自检。普通运行需要 FUSE；若发行版没有 FUSE 2，可通过 APPIMAGE_EXTRACT_AND_RUN=1 ./TelegramVideoDownloader-<version>-x86_64.AppImage 启动（从包内解压后执行，无需安装系统包）。AppImage 使用发行版本机 Fontconfig/FreeType/Expat/HarfBuzz，避免较旧打包字体库解析新版 KDE 字体配置时发生兼容警告。
+
+**tar.gz（备用/便携目录）**：
 解压后进入 telegram-video-downloader 目录，执行 ./telegram-video-downloader。请保留同目录的 _internal 文件夹；不能只复制单独 ELF。先用 ./telegram-video-downloader --self-test 检查资源、Qt 界面和后台线程（临时合成数据、无真实账号、退出自动清理）。--version 显示版本号。
 
 Fedora KDE 和 Ubuntu KDE 可使用 Qt Wayland（QT_QPA_PLATFORM=wayland）；若旧驱动的原生 Wayland 出现兼容问题，可单次用 QT_QPA_PLATFORM=xcb 启动。没有系统托盘时，关闭主窗口会安全退出，不会把程序隐藏到无法打开的地方。XDG Downloads 的实际位置由 user-dirs.dirs 确定。
@@ -22,3 +25,5 @@ Windows 的 LOCALAPPDATA 原配置、旧文件路径与凭据管理器完全保�
 
 ## 开发与维护
 使用独立 Python 3.11–3.13（建议 3.13），依据 requirements-dev.txt 安装依赖，执行 python -m pytest。Linux 打包调用 TVD_PYTHON=/path/to/venv/bin/python ./build-linux.sh；输出 work/linux-build 的 tar.gz 与 SHA256。需要本机 Qt 依赖、FFmpeg；在 Linux 上原生构建，不能跨用 Windows EXE。
+
+AppImage 构建：先运行 build-linux.sh，再使用相同 TVD_BUILD_DIR 运行 ./build-appimage.sh。可通过 TVD_APPIMAGETOOL 指向已下载的官方 1.9.1 x86_64 工具；脚本固定校验其 SHA256，并抽取和校验其内部 Type 2 runtime，不使用未固定的在线 runtime。生成 zstd SquashFS、检查真正 Type 2 格式及空更新元数据、执行打包 GUI 自检；输出 AppImage 与 SHA256。仅 AppImage 副本移除四种字体栈库（Fontconfig、FreeType、Expat、HarfBuzz）；保留其他 Qt/Python 库及原 onedir 文件。请勿跨架构构建或随意删移其他动态库。官方工具来源：https://github.com/AppImage/appimagetool/releases/expanded_assets/1.9.1 。
